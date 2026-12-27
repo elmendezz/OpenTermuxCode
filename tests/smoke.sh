@@ -83,13 +83,13 @@ platform_case() {
 }
 TP="PREFIX=/data/data/com.termux/files/usr"
 platform_case "armv7l termux" \
-  "android|armv7|usque|usque|1|usque_4.2.1_linux_armv7.zip|yes|usque.json|-c /tmp/conf l4-http-proxy -b 127.0.0.1 -p 8789" \
+  "android|armv7|usque|usque|1|usque_5.0.0_linux_armv7.zip|yes|usque.json|-c /tmp/conf l4-http-proxy -b 127.0.0.1 -p 8789" \
   FAKE_S=Linux FAKE_M=armv7l "$TP"
 platform_case "armv8l termux" \
-  "android|armv7|usque|usque|1|usque_4.2.1_linux_armv7.zip|yes|usque.json|-c /tmp/conf l4-http-proxy -b 127.0.0.1 -p 8789" \
+  "android|armv7|usque|usque|1|usque_5.0.0_linux_armv7.zip|yes|usque.json|-c /tmp/conf l4-http-proxy -b 127.0.0.1 -p 8789" \
   FAKE_S=Linux FAKE_M=armv8l "$TP"
 platform_case "unknown+dpkg armhf termux" \
-  "android|armv7|usque|usque|1|usque_4.2.1_linux_armv7.zip|yes|usque.json|-c /tmp/conf l4-http-proxy -b 127.0.0.1 -p 8789" \
+  "android|armv7|usque|usque|1|usque_5.0.0_linux_armv7.zip|yes|usque.json|-c /tmp/conf l4-http-proxy -b 127.0.0.1 -p 8789" \
   FAKE_S=Linux FAKE_M=unknown FAKE_DPKG=armhf "$TP"
 platform_case "aarch64 termux" \
   "android|arm64|minimal|warp-minimal|1|warp-minimal_v0.4.0_android_arm64.tar.gz|yes|config.json|-config /tmp/conf" \
@@ -98,7 +98,7 @@ platform_case "armv7 termux minimal forced" \
   "android|armv7|minimal|warp-minimal|1|warp-minimal_v0.4.0_android_armv7.tar.gz|no|config.json|-config /tmp/conf" \
   FAKE_S=Linux FAKE_M=armv7l "$TP" OUC_WARP_BACKEND=minimal
 platform_case "usque android arm64" \
-  "android|arm64|usque|usque|1|usque_4.2.1_android_arm64.zip|yes|usque.json|-c /tmp/conf l4-http-proxy -b 127.0.0.1 -p 8789" \
+  "android|arm64|usque|usque|1|usque_5.0.0_android_arm64.zip|yes|usque.json|-c /tmp/conf l4-http-proxy -b 127.0.0.1 -p 8789" \
   FAKE_S=Linux FAKE_M=aarch64 "$TP" OUC_WARP_BACKEND=usque
 platform_case "linux aarch64" \
   "linux|arm64|minimal|warp-minimal|0|warp-minimal_v0.4.0_linux_arm64.tar.gz|yes|config.json|-config /tmp/conf" \
@@ -107,7 +107,7 @@ platform_case "linux x86_64" \
   "linux|amd64|minimal|warp-minimal|0|warp-minimal_v0.4.0_linux_amd64.tar.gz|yes|config.json|-config /tmp/conf" \
   FAKE_S=Linux FAKE_M=x86_64
 platform_case "usque linux amd64" \
-  "linux|amd64|usque|usque|0|usque_4.2.1_linux_amd64.zip|yes|usque.json|-c /tmp/conf l4-http-proxy -b 127.0.0.1 -p 8789" \
+  "linux|amd64|usque|usque|0|usque_5.0.0_linux_amd64.zip|yes|usque.json|-c /tmp/conf l4-http-proxy -b 127.0.0.1 -p 8789" \
   FAKE_S=Linux FAKE_M=x86_64 OUC_WARP_BACKEND=usque
 
 # 6) config-util.py

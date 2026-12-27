@@ -18,6 +18,7 @@ GUARD="$DEST/guard"
 PIDFILE="$RUN/$OUC_RUN_NAME.pid"
 
 mkdir -p "$RUN" "$LOGS" "$GUARD" "$DEST/etc" 2>/dev/null || true
+ouc_serialize "$DEST"
 
 if [ -f "$DEST/.no-warp" ]; then
   echo "[warn] $(t ws_disabled "$DEST/.no-warp")"
@@ -89,11 +90,18 @@ else
   CMD=("$BIN" "${OUC_ARGV[@]}")
 fi
 
+# usque's Go runtime crashes on 32-bit ARM (runtime.pMask.set / fatal index
+# out of range in the scheduler); GOMAXPROCS=1 avoids the parallel GC/scheduler
+# path on armv7.
+if [ "$OUC_WARP_BACKEND" = usque ] && [ "$OUC_ARCH" = armv7 ]; then
+  export GOMAXPROCS="${GOMAXPROCS:-1}"
+fi
+
 echo "[..] $(t ws_starting "$OUC_BIN_NAME" "$PORT")"
 if [ -n "${OUC_CA:-}" ] && [ -s "$OUC_CA" ]; then
-  SSL_CERT_FILE="$OUC_CA" nohup "${CMD[@]}" >> "$LOGS/daemon.log" 2>&1 &
+  SSL_CERT_FILE="$OUC_CA" nohup "${CMD[@]}" 9>&- >> "$LOGS/daemon.log" 2>&1 &
 else
-  nohup "${CMD[@]}" >> "$LOGS/daemon.log" 2>&1 &
+  nohup "${CMD[@]}" 9>&- >> "$LOGS/daemon.log" 2>&1 &
 fi
 PID=$!
 echo "$PID" > "$PIDFILE"
@@ -127,7 +135,7 @@ fi
 if [ "$OUC_WARP_BACKEND" = minimal ]; then pool_ready || true; fi
 
 if ! pgrep -f "$DEST/scripts/warp-guard.sh" >/dev/null 2>&1; then
-  nohup bash "$DEST/scripts/warp-guard.sh" >> "$LOGS/guard.log" 2>&1 &
+  nohup bash "$DEST/scripts/warp-guard.sh" 9>&- >> "$LOGS/guard.log" 2>&1 &
   echo $! > "$RUN/guard.pid"
 fi
 

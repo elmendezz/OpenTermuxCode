@@ -22,7 +22,7 @@
 
 OUC_WARP_VER="${OUC_WARP_VERSION:-v0.4.0}"
 OUC_WARP_REPO="${OUC_WARP_REPO:-Deury08/warp-minimal}"
-OUC_USQUE_VER="${OUC_USQUE_VERSION:-v4.2.1}"
+OUC_USQUE_VER="${OUC_USQUE_VERSION:-v5.0.0}"
 OUC_USQUE_REPO="${OUC_USQUE_REPO:-Diniboy1123/usque}"
 
 ouc_os() {
@@ -278,13 +278,32 @@ ouc_backend_alive() {
   (exec 3<>"/dev/tcp/127.0.0.1/$port") >/dev/null 2>&1
 }
 
+# ouc_serialize DEST -> serialize tunnel start/stop/recycle with flock.
+# Reentrant: children inherit OUC_LOCK_HELD=1 and skip re-locking.
+ouc_serialize() {
+  [ "${OUC_LOCK_HELD:-0}" = 1 ] && return 0
+  command -v flock >/dev/null 2>&1 || return 0
+  local dest="${1:-${OUC_WARP_DEST:-$HOME/.local/share/opentermuxcode}}"
+  mkdir -p "$dest/run" 2>/dev/null || true
+  exec 9>"$dest/run/tunnel.lock"
+  flock -w 180 9 2>/dev/null || true
+  export OUC_LOCK_HELD=1
+}
+
 # ouc_backend_recycle DEST PROXY -> rotate the exit (backend aware).
 ouc_backend_recycle() {
   local dest="$1" proxy="$2"
   case "$OUC_WARP_BACKEND" in
     usque)
-      bash "$dest/scripts/warp-stop.sh" >/dev/null 2>&1 || true
-      nohup bash "$dest/scripts/warp-start.sh" >/dev/null 2>&1 &
+      # Detached stop+start so the caller (e.g. the guard) is never killed
+      # mid-recycle. OUC_KEEP_GUARD=1 stops warp-stop.sh from killing the
+      # guard (and thus the parent shell that would otherwise launch the
+      # restart); warp-start.sh reuses the running guard.
+      (
+        ouc_serialize "$dest"
+        OUC_KEEP_GUARD=1 bash "$dest/scripts/warp-stop.sh" >/dev/null 2>&1 || true
+        bash "$dest/scripts/warp-start.sh" >/dev/null 2>&1
+      ) >/dev/null 2>&1 &
       ;;
     *)
       curl -s --noproxy '*' -m 10 -X POST "$proxy/recycle" >/dev/null 2>&1 ;;

@@ -8,13 +8,18 @@ DEST="${OUC_WARP_DEST:-$HOME/.local/share/opentermuxcode}"
 # shellcheck source=/dev/null
 . "$DEST/scripts/platform.sh"
 
+ouc_serialize "$DEST"
+
 BIN="$DEST/bin/$OUC_BIN_NAME"
 RUN="$DEST/run"
 
 if [ -t 1 ]; then echo "[..] $(t wst_stop)"; fi
 
-if [ -f "$RUN/guard.pid" ]; then kill "$(cat "$RUN/guard.pid" 2>/dev/null)" 2>/dev/null || true; fi
-pkill -f "$DEST/scripts/warp-guard.sh" 2>/dev/null || true
+# Recycles keep the guard alive (OUC_KEEP_GUARD=1); an explicit stop kills it.
+if [ "${OUC_KEEP_GUARD:-0}" != 1 ]; then
+  if [ -f "$RUN/guard.pid" ]; then kill "$(cat "$RUN/guard.pid" 2>/dev/null)" 2>/dev/null || true; fi
+  pkill -f "$DEST/scripts/warp-guard.sh" 2>/dev/null || true
+fi
 if [ -f "$RUN/$OUC_RUN_NAME.pid" ]; then kill "$(cat "$RUN/$OUC_RUN_NAME.pid" 2>/dev/null)" 2>/dev/null || true; fi
 pkill -f "$BIN" 2>/dev/null || true
 sleep 1
