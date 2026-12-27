@@ -56,6 +56,7 @@ set_active() {
 # Lines: "<canon> <expiry_epoch>". Shared with the retry plugin.
 BURNT_FILE="$POOL_DIR/burnt"
 BURNT_MAX=500
+TURBO_JSON="$POOL_DIR/turbo.json" # shared openhop burnt list (hashes only), synced by turbo-sync.sh
 
 burnt_canon() { # ip -> IPv4 itself, or IPv6 first 4 hextets + ::/64
   local ip="${1%%\%*}" head
@@ -98,11 +99,34 @@ burnt_add() { # canon -> record until next reset (best effort, prunes expired)
   rm -f "$tmp"
 }
 
-burnt_contains() { # canon -> 0 if listed and unexpired
-  local canon="$1" now
-  [ -n "$canon" ] && [ -f "$BURNT_FILE" ] || return 1
+turbo_listed() { # canon -> 0 if the shared openhop turbo list has it burnt
+  [ "${OUC_TURBO:-1}" != 0 ] || return 1
+  [ -n "$1" ] && [ -f "$TURBO_JSON" ] || return 1
+  command -v sha256sum >/dev/null 2>&1 || return 1
+  local canon="$1" now sod day h
   now="$(date -u +%s)"
-  awk -v now="$now" -v c="$canon" '$1 == c && $2 + 0 > now { found = 1 } END { exit !found }' "$BURNT_FILE" 2>/dev/null
+  sod=$((now - now % 86400))
+  day="$(date -u +%Y-%m-%d)"
+  h="$(printf 'openhop-turbo:%s:%s' "$day" "$canon" | sha256sum | cut -c1-16)"
+  grep -q "\"$h\"" "$TURBO_JSON" 2>/dev/null && return 0
+  # Yesterday's entries stay valid until the 01:05 UTC reset.
+  if [ "$now" -lt $((sod + 3900)) ]; then
+    day="$(date -u -d "@$((sod - 86400))" +%Y-%m-%d 2>/dev/null || true)"
+    [ -n "$day" ] || return 1
+    h="$(printf 'openhop-turbo:%s:%s' "$day" "$canon" | sha256sum | cut -c1-16)"
+    grep -q "\"$h\"" "$TURBO_JSON" 2>/dev/null && return 0
+  fi
+  return 1
+}
+
+burnt_contains() { # canon -> 0 if listed (local burnt file or shared turbo list) and unexpired
+  local canon="$1" now
+  [ -n "$canon" ] || return 1
+  if [ -f "$BURNT_FILE" ]; then
+    now="$(date -u +%s)"
+    awk -v now="$now" -v c="$canon" '$1 == c && $2 + 0 > now { found = 1 } END { exit !found }' "$BURNT_FILE" 2>/dev/null && return 0
+  fi
+  turbo_listed "$canon"
 }
 
 port_open() { (exec 3<>"/dev/tcp/127.0.0.1/$1") >/dev/null 2>&1; }
@@ -416,6 +440,13 @@ cmd_next() {
     if [ "${OUC_POOL_NO_BURN:-0}" != 1 ]; then
       burnt_add "$prev_canon"
       plog "next: burnt $prev_canon (from $prev $prev_ip)"
+      # Report to the shared openhop turbo list BEFORE switching, while the
+      # router still exits through prev (the server only stores matches).
+      if [ -x "$DEST/scripts/turbo-sync.sh" ]; then
+        local tmode=w
+        slot_is_warp "$prev" || tmode=t
+        nohup setsid bash "$DEST/scripts/turbo-sync.sh" report "$tmode" "$prev_ip" 9>&- 8>&- 7>&- >> "$POOL_LOG" 2>&1 < /dev/null &
+      fi
     fi
   fi
   deadline=$(( $(date +%s) + ${OUC_POOL_WAIT:-200} ))
@@ -550,6 +581,10 @@ cmd_tick() {
         ;;
     esac
   done
+  # opentermuxcode: keep the shared openhop turbo burnt list fresh (self-gating).
+  if [ -x "$DEST/scripts/turbo-sync.sh" ]; then
+    nohup setsid bash "$DEST/scripts/turbo-sync.sh" sync 9>&- 8>&- 7>&- >> "$LOGS/pool-tick.log" 2>&1 < /dev/null &
+  fi
   return 0
 }
 
@@ -591,6 +626,11 @@ cmd_status() {
     port_open "$(slot_port "$s")" && alive="$alive, port $(slot_port "$s") open"
     echo "$s: state=${st:-unknown} ip=${ip:-?} $alive"
   done
+  local tn=0 bn=0 now
+  now="$(date -u +%s)"
+  [ -f "$TURBO_JSON" ] && tn="$(grep -o '"[0-9a-f]\{16\}":' "$TURBO_JSON" 2>/dev/null | wc -l | tr -d ' ')"
+  [ -f "$BURNT_FILE" ] && bn="$(awk -v now="$now" '$2 + 0 > now { c++ } END { print c + 0 }' "$BURNT_FILE" 2>/dev/null)"
+  echo "turbo: shared_entries=${tn:-0} local_burnt=${bn:-0}"
 }
 
 case "${1:-}" in
