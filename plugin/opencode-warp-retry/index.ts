@@ -395,7 +395,8 @@ function torNewnym(config: Config): Promise<boolean> {
   const dest = dirname(dirname(dirname(config.burntFile)))
   let cookie = ""
   try {
-    cookie = readFileSync(`${dest}/var/tor/control_auth_cookie`, "utf8").trim()
+    // Tor's cookie file is 32 raw bytes, not hex text: hex-encode for AUTHENTICATE.
+    cookie = readFileSync(`${dest}/var/tor/control_auth_cookie`).toString("hex")
   } catch {
     return Promise.resolve(false)
   }
