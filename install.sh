@@ -258,6 +258,15 @@ for prof in "$HOME/.bashrc" "$HOME/.profile"; do
     printf '\n# OpenTermuxCode PATH\nexport PATH="$HOME/.local/bin:$PATH"\n' >> "$prof"
   fi
 done
+if command -v fish >/dev/null 2>&1 || [ -d "$HOME/.config/fish" ]; then
+  mkdir -p "$HOME/.config/fish/conf.d" 2>/dev/null || true
+  cat > "$HOME/.config/fish/conf.d/opentermuxcode.fish" <<'EOF' 2>/dev/null || true
+# OpenTermuxCode PATH
+if test -d "$HOME/.local/bin"; and not contains "$HOME/.local/bin" $PATH
+    set -gx PATH "$HOME/.local/bin" $PATH
+end
+EOF
+fi
 echo "[ok] $(t path_ok)"
 export PATH="$LBIN:$PATH"
 

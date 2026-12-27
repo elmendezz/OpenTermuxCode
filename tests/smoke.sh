@@ -220,5 +220,32 @@ else
   fail "termux_pkgs install retry count ($(grep -c 'pkg install' "$TMP/apt2.log"))"
 fi
 
+# 9) lane: Node apps must get NODE_USE_ENV_PROXY with the proxy; cleared in direct mode
+LANE="$TMP/lanebin"
+mkdir -p "$LANE"
+cat > "$LANE/curl" <<'EOF'
+#!/usr/bin/env bash
+printf 'ip=203.0.113.7\nwarp=on\n{"healthy":2}\n'
+EOF
+cat > "$TMP/real-opencode" <<'EOF'
+#!/usr/bin/env bash
+printf '%s|%s\n' "${NODE_USE_ENV_PROXY:-}" "${HTTPS_PROXY:-}"
+EOF
+chmod +x "$LANE/curl" "$TMP/real-opencode"
+lane_out="$(env -i PATH="$LANE:/usr/bin:/bin" HOME="$TMP/home" OUC_WARP_DEST="$ROOT" OTC_REAL_BIN="$TMP/real-opencode" \
+  bash "$ROOT/scripts/lane.sh" 2>/dev/null)"
+assert_eq "$lane_out" "1|http://127.0.0.1:8789" "lane sets NODE_USE_ENV_PROXY when tunnel healthy"
+LD="$TMP/lanedest"
+mkdir -p "$LD/scripts"
+cp "$ROOT/scripts/i18n.sh" "$ROOT/scripts/platform.sh" "$ROOT/scripts/lane.sh" "$LD/scripts/"
+touch "$LD/.no-warp"
+lane_out2="$(env -i PATH="$LANE:/usr/bin:/bin" HOME="$TMP/home" OUC_WARP_DEST="$LD" OTC_REAL_BIN="$TMP/real-opencode" \
+  HTTPS_PROXY=http://127.0.0.1:8789 NODE_USE_ENV_PROXY=1 bash "$LD/scripts/lane.sh" 2>/dev/null)"
+assert_eq "$lane_out2" "|" "lane clears NODE_USE_ENV_PROXY in direct mode"
+
+# 10) fish shell PATH integration
+grep -q 'conf.d/opentermuxcode.fish' "$ROOT/install.sh" && pass "install writes fish conf" || fail "install fish conf"
+grep -q 'conf.d/opentermuxcode.fish' "$ROOT/uninstall.sh" && pass "uninstall removes fish conf" || fail "uninstall fish conf"
+
 echo
 if [ "$FAIL" -eq 0 ]; then echo "ALL PASS"; else echo "$FAIL FAILED"; exit 1; fi

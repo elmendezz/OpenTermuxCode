@@ -20,7 +20,7 @@ un menú bilingüe y auto-arranque al encender (opcional).
   guard en segundo plano).
 - **Bilingüe**: English y español, cambiable en cualquier momento.
 - **Lanzadores + menú**: `opencode` (shim), menú `otc` / `oc`, `otc-doctor`,
-  `otc-hop`, …
+  `otc-hop`, … añadidos al PATH en bash y fish.
 - **Auto-arranque**: instala un script de Termux:Boot.
 
 ## Requisitos

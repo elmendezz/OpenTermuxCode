@@ -19,7 +19,7 @@ and optional auto-start at boot.
   exit (/64) and retries automatically (retry plugin + background guard).
 - **Bilingual**: English and español, switchable at any time.
 - **Launchers + menu**: `opencode` (shim), `otc` / `oc` menu, `otc-doctor`,
-  `otc-hop`, …
+  `otc-hop`, … added to PATH for bash and fish.
 - **Boot auto-start**: installs a Termux:Boot script.
 
 ## Requirements

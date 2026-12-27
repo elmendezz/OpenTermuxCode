@@ -22,13 +22,15 @@ fi
 
 if [ -f "$DEST/.no-warp" ]; then
   [ -t 2 ] && echo "[i] $(t ln_direct_nowarp)" >&2
-  unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
+  unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy NODE_USE_ENV_PROXY
 elif ouc_backend_healthy "$PROXY"; then
   export HTTPS_PROXY="$PROXY" HTTP_PROXY="$PROXY" ALL_PROXY="$PROXY"
   export https_proxy="$PROXY" http_proxy="$PROXY" all_proxy="$PROXY"
+  # Node's fetch/http ignore *_PROXY unless this is set (OpenCode is a Node app).
+  export NODE_USE_ENV_PROXY=1
 else
   [ -t 2 ] && echo "[warn] $(t ln_down)" >&2
-  unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
+  unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy NODE_USE_ENV_PROXY
   # heal once in the background; the lock dir prevents request storms
   if mkdir "$DEST/run/lane-heal.lock" 2>/dev/null; then
     nohup bash -c 'D="$1"; echo $$ > "$D/run/lane-heal.lock/pid"; bash "$D/scripts/warp-start.sh" >> "$D/logs/lane-heal.log" 2>&1; rm -rf "$D/run/lane-heal.lock"' _ "$DEST" >/dev/null 2>&1 &

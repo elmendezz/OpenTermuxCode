@@ -71,6 +71,7 @@ for prof in "$HOME/.bashrc" "$HOME/.profile"; do
     { skip = 0; print }
   ' "$prof" > "$prof.otc.$$" 2>/dev/null && mv "$prof.otc.$$" "$prof"
 done
+rm -f "$HOME/.config/fish/conf.d/opentermuxcode.fish"
 
 BOOT_SH="$HOME/.termux/boot/opentermuxcode.sh"
 if [ -f "$BOOT_SH" ]; then
