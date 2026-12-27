@@ -30,10 +30,30 @@ dl() { curl -fsSL --noproxy '*' -m 300 "$1" -o "$2" 2>/dev/null; }
 
 install_deb() {
   local deb="$1"
-  dpkg -i "$deb" >/dev/null 2>&1 && return 0
-  apt-get install -f -y >/dev/null 2>&1 || true
-  dpkg -i "$deb" >/dev/null 2>&1 && return 0
-  apt-get install -y "$deb" >/dev/null 2>&1
+  if dpkg -i "$deb"; then return 0; fi
+  echo "[..] $(t oc_fix_deps)"
+  apt-get install -f -y || true
+  if dpkg -i "$deb"; then return 0; fi
+  apt-get install -y "$deb"
+}
+
+node_bin() {
+  if [ -x "$TERMUX_PREFIX/bin/node" ]; then
+    printf '%s\n' "$TERMUX_PREFIX/bin/node"
+  elif command -v node >/dev/null 2>&1; then
+    command -v node
+  fi
+}
+
+ensure_node_ffi() {
+  local n
+  n="$(node_bin || true)"
+  if [ -n "$n" ] && "$n" --experimental-ffi -e "" >/dev/null 2>&1; then
+    return 0
+  fi
+  echo "[..] $(t oc_node_upgrade)"
+  pkg update -y >/dev/null 2>&1 || true
+  pkg install -y nodejs || pkg install -y nodejs-lts || true
 }
 
 finish_verify() {
@@ -110,10 +130,9 @@ install_arm32() {
   mkdir -p "$tmp" || return 1
 
   echo "[..] $(t oc_deps)"
-  pkg install -y ca-certificates curl ripgrep >/dev/null 2>&1 || true
-  if ! command -v node >/dev/null 2>&1; then
-    pkg install -y nodejs >/dev/null 2>&1 || pkg install -y nodejs-lts >/dev/null 2>&1 || true
-  fi
+  pkg update -y >/dev/null 2>&1 || true
+  pkg install -y ca-certificates curl ripgrep || true
+  ensure_node_ffi
 
   api="$(api_release nawa316/opencode-armv7-termux || true)"
   tag="$(printf '%s' "$api" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1)"
@@ -155,6 +174,9 @@ main() {
     v="$("$real" --version 2>/dev/null | head -n1)"
     if [ -n "$v" ]; then
       echo "[ok] $(t oc_already "$v" "$real")"
+      case "$(dpkg --print-architecture 2>/dev/null || true)" in
+        arm|armhf|armel) ensure_node_ffi ;;
+      esac
       return 0
     fi
   fi

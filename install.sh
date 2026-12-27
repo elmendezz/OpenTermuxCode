@@ -86,9 +86,14 @@ if [ "$OUC_OS" = android ] && command -v pkg >/dev/null 2>&1; then
   PKGS="ca-certificates curl unzip proot python3 procps"
   if [ "$OUC_ARCH" = armv7 ]; then PKGS="$PKGS ripgrep nodejs"; fi
   echo "[..] $(t pkg_install "$PKGS")"
+  pkg update -y >/dev/null 2>&1 || true
   if ! pkg install -y $PKGS >/dev/null 2>&1; then
-    pkg update -y >/dev/null 2>&1 || true
-    pkg install -y $PKGS >/dev/null 2>&1 || echo "[warn] $(t pkg_failed)"
+    echo "[warn] $(t pkg_failed)"
+    pkg install -y $PKGS 2>&1 | tail -n 8 | sed 's/^/       /' || true
+  fi
+  if [ "$OUC_ARCH" = armv7 ] && ! node --experimental-ffi -e "" >/dev/null 2>&1; then
+    echo "[..] $(t oc_node_upgrade)"
+    pkg install -y nodejs 2>&1 | tail -n 8 | sed 's/^/       /' || true
   fi
 fi
 if ! command -v curl >/dev/null 2>&1; then

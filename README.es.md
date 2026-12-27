@@ -106,8 +106,9 @@ opencode -> HTTPS_PROXY http://127.0.0.1:8789 -> usque / warp-minimal -> Cloudfl
   loader dinámico).
 - Android no tiene `/etc/resolv.conf`; ambos backends corren bajo `proot` con
   binds de `resolv.conf`/`hosts` (`pkg install proot`).
-- La TUI de OpenCode necesita Node.js >= 26.4 (`pkg install nodejs`). Con Node
-  más viejo sigue funcionando `opencode serve`.
+- La TUI de OpenCode necesita Node.js >= 26.4 (`pkg install nodejs`). En armv7
+  el instalador refresca `pkg` y actualiza/reemplaza Node por la build con FFI;
+  con Node más viejo sigue funcionando `opencode serve`.
 
 ## Solución de problemas
 

@@ -137,5 +137,17 @@ assert_eq "$chk2" "1 some-other-plugin" "config keeps other plugins"
 grep -q 'recycleCmd' "$ROOT/plugin/opencode-warp-retry/index.ts" && pass "plugin has recycleCmd" || fail "plugin recycleCmd"
 grep -q 'opentermuxcode/logs/retry-plugin.log' "$ROOT/plugin/opencode-warp-retry/index.ts" && pass "plugin log path" || fail "plugin log path"
 
+# 8) armv7 install: refresh pkg lists, ensure Node --experimental-ffi, show dpkg errors
+grep -q 'pkg update -y' "$ROOT/install.sh" && pass "install refreshes pkg lists" || fail "install refreshes pkg lists"
+grep -q 'oc_node_upgrade' "$ROOT/install.sh" && pass "install checks Node FFI on armv7" || fail "install checks Node FFI"
+if grep -q 'pkg update -y' "$ROOT/scripts/install-opencode.sh" \
+   && grep -q 'ensure_node_ffi' "$ROOT/scripts/install-opencode.sh" \
+   && grep -q -- '--experimental-ffi' "$ROOT/scripts/install-opencode.sh" \
+   && grep -q 'if dpkg -i "$deb"; then return 0; fi' "$ROOT/scripts/install-opencode.sh"; then
+  pass "arm32 installer upgrades Node and shows dpkg errors"
+else
+  fail "arm32 node/dpkg handling"
+fi
+
 echo
 if [ "$FAIL" -eq 0 ]; then echo "ALL PASS"; else echo "$FAIL FAILED"; exit 1; fi
