@@ -91,8 +91,13 @@ Log de arranque: `~/.local/share/opentermuxcode/logs/boot.log`.
 opencode -> HTTPS_PROXY http://127.0.0.1:8789 -> usque / warp-minimal -> Cloudflare WARP
 ```
 
-- El shim solo exporta las variables de proxy cuando el túnel está sano; si no,
-  OpenCode corre directo y el túnel se auto-repara en segundo plano.
+- El shim siempre apunta OpenCode al proxy WARP local (fail-closed): si el
+  túnel está caído, OpenCode falla y el túnel se auto-repara en segundo plano.
+  Nunca cae a la conexión directa.
+- Al arrancar, el script de Termux:Boot espera la red, levanta el túnel e inicia
+  el servidor en segundo plano de OpenCode (`opencode service start`, puerto
+  4096). Conéctate desde la app con `opencode pair` (enlace de un solo uso, 5
+  min) o con la URL + contraseña en `~/.config/opencode/service.json`.
 - El plugin de reintento llama a `scripts/recycle.sh` ante errores de límite
   gratuito, espera `warp=on` con una IP nueva y le pide a OpenCode reintentar.
 - Un guard en segundo plano vigila el log de OpenCode por errores de límite y
@@ -116,7 +121,8 @@ opencode -> HTTPS_PROXY http://127.0.0.1:8789 -> usque / warp-minimal -> Cloudfl
   salida, guard y plugin.
 - Túnel caído: `otc-start`; revisa `pkg install proot ca-certificates` y que la
   salida UDP 443 esté permitida.
-- Forzar modo directo: `touch ~/.local/share/opentermuxcode/.no-warp`.
+- Desactivar el túnel: `touch ~/.local/share/opentermuxcode/.no-warp` (OpenCode
+  falla cerrado; no hay modo directo). Bórralo y ejecuta `otc-start`.
 - Logs: menú → Logs, `~/.local/share/opentermuxcode/logs/` y
   `~/.local/share/opencode/log/opencode.log`.
 

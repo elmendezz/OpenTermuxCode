@@ -48,6 +48,7 @@ fi
 # 4) boot auto-start wiring
 grep -q 'BOOT_DIR="$HOME/.termux/boot"' "$ROOT/install.sh" && grep -q 'opentermuxcode.sh' "$ROOT/install.sh" && pass "install writes boot script path" || fail "install boot script path"
 grep -q 'Termux:Boot' "$ROOT/install.sh" && pass "install mentions Termux:Boot" || fail "install Termux:Boot guide"
+grep -q 'service start' "$ROOT/install.sh" && pass "boot script starts OpenCode server" || fail "boot script starts OpenCode server"
 grep -q 'termux/boot/opentermuxcode.sh' "$ROOT/uninstall.sh" && pass "uninstall removes boot script" || fail "uninstall boot script removal"
 
 # 5) platform matrix
@@ -220,28 +221,48 @@ else
   fail "termux_pkgs install retry count ($(grep -c 'pkg install' "$TMP/apt2.log"))"
 fi
 
-# 9) lane: Node apps must get NODE_USE_ENV_PROXY with the proxy; cleared in direct mode
+# 9) lane: fail-closed WARP lane. Node apps always get the proxy + NODE_USE_ENV_PROXY;
+# tunnel down or .no-warp never falls back to direct; NO_PROXY is loopback only.
 LANE="$TMP/lanebin"
-mkdir -p "$LANE"
+LANE2="$TMP/lanebin2"
+mkdir -p "$LANE" "$LANE2"
 cat > "$LANE/curl" <<'EOF'
 #!/usr/bin/env bash
 printf 'ip=203.0.113.7\nwarp=on\n{"healthy":2}\n'
 EOF
+cat > "$LANE2/curl" <<'EOF'
+#!/usr/bin/env bash
+exit 7
+EOF
 cat > "$TMP/real-opencode" <<'EOF'
 #!/usr/bin/env bash
-printf '%s|%s\n' "${NODE_USE_ENV_PROXY:-}" "${HTTPS_PROXY:-}"
+printf '%s|%s|%s|%s\n' "${NODE_USE_ENV_PROXY:-}" "${HTTPS_PROXY:-}" "${NO_PROXY:-}" "${NODE_OPTIONS:-}"
 EOF
-chmod +x "$LANE/curl" "$TMP/real-opencode"
-lane_out="$(env -i PATH="$LANE:/usr/bin:/bin" HOME="$TMP/home" OUC_WARP_DEST="$ROOT" OTC_REAL_BIN="$TMP/real-opencode" \
-  bash "$ROOT/scripts/lane.sh" 2>/dev/null)"
-assert_eq "$lane_out" "1|http://127.0.0.1:8789" "lane sets NODE_USE_ENV_PROXY when tunnel healthy"
+chmod +x "$LANE/curl" "$LANE2/curl" "$TMP/real-opencode"
 LD="$TMP/lanedest"
-mkdir -p "$LD/scripts"
+mkdir -p "$LD/scripts" "$LD/run" "$LD/logs"
 cp "$ROOT/scripts/i18n.sh" "$ROOT/scripts/platform.sh" "$ROOT/scripts/lane.sh" "$LD/scripts/"
+printf '#!/usr/bin/env bash\nexit 0\n' > "$LD/scripts/warp-start.sh"
+lane_run() { # $1=curl bin dir, extra env via remaining args
+  local bin="$1"; shift
+  env -i PATH="$bin:/usr/bin:/bin" HOME="$TMP/home" OUC_WARP_DEST="$LD" OTC_REAL_BIN="$TMP/real-opencode" "$@" \
+    bash "$LD/scripts/lane.sh" 2>/dev/null
+}
+lane_out="$(lane_run "$LANE")"
+assert_eq "$(printf '%s\n' "$lane_out" | cut -d'|' -f1-3)" "1|http://127.0.0.1:8789|localhost,127.0.0.1,::1,0.0.0.0" \
+  "lane sets proxy + NODE_USE_ENV_PROXY (loopback NO_PROXY) when tunnel healthy"
+assert_eq "$(printf '%s' "${lane_out#*|*|*|}" | grep -o -- '--tls-cipher-list=' | wc -l | tr -d ' ')" "1" \
+  "lane sets TLS cipher list once"
+lane_down="$(lane_run "$LANE2")"
+assert_eq "$(printf '%s\n' "$lane_down" | cut -d'|' -f1-3)" "1|http://127.0.0.1:8789|localhost,127.0.0.1,::1,0.0.0.0" \
+  "lane fails closed (keeps proxy env) when tunnel is down"
 touch "$LD/.no-warp"
-lane_out2="$(env -i PATH="$LANE:/usr/bin:/bin" HOME="$TMP/home" OUC_WARP_DEST="$LD" OTC_REAL_BIN="$TMP/real-opencode" \
-  HTTPS_PROXY=http://127.0.0.1:8789 NODE_USE_ENV_PROXY=1 bash "$LD/scripts/lane.sh" 2>/dev/null)"
-assert_eq "$lane_out2" "|" "lane clears NODE_USE_ENV_PROXY in direct mode"
+lane_nw="$(lane_run "$LANE")"
+assert_eq "$(printf '%s\n' "$lane_nw" | cut -d'|' -f1-3)" "1|http://127.0.0.1:8789|localhost,127.0.0.1,::1,0.0.0.0" \
+  "lane ignores .no-warp (no direct fallback)"
+lane_pre="$(lane_run "$LANE" NODE_OPTIONS="--tls-cipher-list=preset")"
+assert_eq "$(printf '%s\n' "$lane_pre" | cut -d'|' -f4)" "--tls-cipher-list=preset" \
+  "lane does not duplicate an existing TLS cipher list"
 
 # 10) fish shell PATH integration
 grep -q 'conf.d/opentermuxcode.fish' "$ROOT/install.sh" && pass "install writes fish conf" || fail "install fish conf"

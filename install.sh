@@ -210,7 +210,20 @@ if [ "$OUC_OS" = android ]; then
 export OUC_WARP_DEST="$DEST"
 export PATH="$HOME/.local/bin:\$PATH"
 (command -v termux-wake-lock >/dev/null 2>&1 && termux-wake-lock) >/dev/null 2>&1 || true
-bash "$DEST/scripts/warp-start.sh" >> "$DEST/logs/boot.log" 2>&1 &
+(
+  mkdir -p "$DEST/logs" 2>/dev/null || true
+  echo "=== boot \$(date)"
+  # Wait up to ~120s for network (Wi-Fi may still be coming up at boot).
+  i=0
+  while [ "\$i" -lt 60 ]; do
+    curl -s --noproxy '*' -m 3 -o /dev/null https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null && break
+    sleep 2
+    i=\$((i+1))
+  done
+  bash "$DEST/scripts/warp-start.sh"
+  # OpenCode server (fail-closed via lane.sh: WARP proxy + TLS cipher order).
+  OC_MENU_SKIP=1 "\$HOME/.local/bin/opencode" service start
+) >> "$DEST/logs/boot.log" 2>&1 < /dev/null &
 EOF
   chmod 700 "$BOOT_SH" 2>/dev/null || true
   if [ -f "$BOOT_SH" ]; then
