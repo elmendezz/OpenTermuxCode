@@ -32,7 +32,8 @@
 
 import { Plugin } from "@opencode/plugin"
 import { execFile } from "node:child_process"
-import { appendFileSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs"
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs"
+import { connect as netConnect } from "node:net"
 import { homedir } from "node:os"
 import { dirname } from "node:path"
 
@@ -93,6 +94,19 @@ const PACE_STEPS: ReadonlyArray<readonly [number, number]> = [
   [30, 900],
   [50, 2400],
 ]
+// Extras hunted when the WARP pool is spent: fresh Tor circuits (NEWNYM) and
+// free public HTTP proxies from no-login lists. Both give brand-new egress
+// IPs for free, no account anywhere. HTTPS CONNECT stays end-to-end, so a
+// free proxy sees destination metadata only, never plaintext.
+const TOR_PROXY_URL = "http://127.0.0.1:19050"
+const TOR_CONTROL_PORT = 19051
+const TOR_HUNT_TRIES = 10
+const FREEPROXY_LISTS: ReadonlyArray<readonly [string, string]> = [
+  ["http", "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/http.txt"],
+  ["http", "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/http.txt"],
+]
+const FREEPROXY_MAX_CANDIDATES = 40
+const FREEPROXY_PROBE_TIMEOUT_MS = 7_000
 
 const state = (() => {
   const key = Symbol.for("opencode.warp-retry.state")
@@ -284,7 +298,11 @@ function paceWaitSec(config: Config): number {
 // OpenHop ip_probe verdict, via the gateway instead of a throwaway chat:
 // one tiny request through the candidate egress. 200 = works, 429 =
 // spent (free limit), anything else = unknown (resume anyway).
-async function probeEgress(config: Config): Promise<"works" | "spent" | "unknown"> {
+async function probeEgress(
+  config: Config,
+  proxyUrl: string = config.proxyUrl,
+  timeoutMs: number = PROBE_TIMEOUT_MS,
+): Promise<"works" | "spent" | "unknown"> {
   const result = await run(
     config.curl,
     [
@@ -293,7 +311,7 @@ async function probeEgress(config: Config): Promise<"works" | "spent" | "unknown
       "-m",
       "20",
       "--proxy",
-      config.proxyUrl,
+      proxyUrl,
       "-o",
       "/dev/null",
       "-w",
@@ -308,7 +326,7 @@ async function probeEgress(config: Config): Promise<"works" | "spent" | "unknown
       "-d",
       '{"model":"big-pickle","messages":[{"role":"user","content":"ok"}],"max_tokens":1}',
     ],
-    PROBE_TIMEOUT_MS,
+    timeoutMs,
   )
   const code = /(\d{3})\s*$/.exec(result.output)?.[1]
   if (code === "200") return "works"
@@ -338,17 +356,164 @@ function proxyMatches(proxyUrl: string) {
   }
 }
 
-async function proxyTrace(config: Config) {
+async function proxyTrace(
+  config: Config,
+  proxyUrl: string = config.proxyUrl,
+  timeoutMs: number = TRACE_TIMEOUT_MS,
+) {
   const result = await run(
     config.curl,
-    ["-sS", "--max-time", "8", "--proxy", config.proxyUrl, "https://www.cloudflare.com/cdn-cgi/trace"],
-    TRACE_TIMEOUT_MS,
+    ["-sS", "--max-time", "8", "--proxy", proxyUrl, "https://www.cloudflare.com/cdn-cgi/trace"],
+    timeoutMs,
   )
   if (!result.ok) return { ready: false, ip: null as string | null }
   // Any egress with an IP counts: WARP reports warp=on, the Tor backup
   // reports warp=off but still returns an ip= line.
   const ip = /(^|\r?\n)ip=([^\r\n]+)/.exec(result.output)?.[2]?.trim() ?? null
   return { ready: Boolean(ip), ip }
+}
+
+function poolShPath(config: Config): string | null {
+  const p = `${dirname(dirname(dirname(config.burntFile)))}/scripts/pool.sh`
+  return existsSync(p) ? p : null
+}
+
+async function activateSlot(config: Config, slot: string): Promise<boolean> {
+  const poolSh = poolShPath(config)
+  if (!poolSh) {
+    log(config, `activate ${slot}: pool.sh not found`)
+    return false
+  }
+  const r = await run("bash", [poolSh, "activate", slot], 15_000)
+  if (!r.ok) log(config, `activate ${slot} failed: ${r.output}`)
+  return r.ok
+}
+
+// Ask Tor for a fresh circuit via its control port (cookie auth). Tor asks
+// for at most one NEWNYM per 10s, so callers space the tries out.
+function torNewnym(config: Config): Promise<boolean> {
+  const dest = dirname(dirname(dirname(config.burntFile)))
+  let cookie = ""
+  try {
+    cookie = readFileSync(`${dest}/var/tor/control_auth_cookie`, "utf8").trim()
+  } catch {
+    return Promise.resolve(false)
+  }
+  if (!cookie) return Promise.resolve(false)
+  return new Promise((resolve) => {
+    let settled = false
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const done = (v: boolean) => {
+      if (settled) return
+      settled = true
+      if (timer) clearTimeout(timer)
+      resolve(v)
+    }
+    const sock = netConnect(TOR_CONTROL_PORT, "127.0.0.1")
+    let buf = ""
+    timer = setTimeout(() => {
+      sock.destroy()
+      done(false)
+    }, 6_000)
+    sock.on("connect", () => {
+      sock.write(`AUTHENTICATE ${cookie}\r\nSIGNAL NEWNYM\r\nQUIT\r\n`)
+    })
+    sock.on("data", (chunk) => {
+      buf += chunk.toString()
+      if ((buf.match(/250 OK/g) || []).length >= 2) {
+        sock.end()
+        done(true)
+      }
+    })
+    sock.on("error", () => done(false))
+    sock.on("close", () => done(buf.includes("250 OK")))
+  })
+}
+
+// Fresh Tor circuits are free new egress IPs, no login. Hunt up to
+// TOR_HUNT_TRIES circuits, proving each with the gateway probe before
+// activating the tor slot.
+async function torHunt(config: Config): Promise<{ ok: boolean; ip: string | null }> {
+  for (let n = 1; n <= TOR_HUNT_TRIES; n++) {
+    if (!(await torNewnym(config))) {
+      log(config, "tor hunt: NEWNYM failed (control port down?)")
+      return { ok: false, ip: null }
+    }
+    await delay(12_000)
+    const trace = await proxyTrace(config, TOR_PROXY_URL)
+    if (!trace.ready || !trace.ip) {
+      log(config, `tor hunt: circuit ${n} no egress yet`)
+      await delay(6_000)
+      continue
+    }
+    if (isBurnt(config, trace.ip)) {
+      log(config, `tor hunt: circuit ${n} ${trace.ip} burnt; skipping`)
+      await delay(6_000)
+      continue
+    }
+    const verdict = await probeEgress(config, TOR_PROXY_URL, 15_000)
+    if (verdict === "works") {
+      noteWorking(config)
+      if (await activateSlot(config, "tor")) {
+        log(config, `tor hunt: ${trace.ip} works (circuit ${n})`)
+        return { ok: true, ip: trace.ip }
+      }
+      log(config, "tor hunt: clean Tor egress but activate failed")
+      return { ok: false, ip: null }
+    }
+    if (verdict === "spent") {
+      log(config, `tor hunt: circuit ${n} ${trace.ip} spent`)
+      markBurnt(config, trace.ip)
+    } else {
+      log(config, `tor hunt: circuit ${n} ${trace.ip} unknown`)
+    }
+    await delay(6_000)
+  }
+  log(config, `tor hunt: no clean circuit in ${TOR_HUNT_TRIES} tries`)
+  return { ok: false, ip: null }
+}
+
+// Free public HTTP proxies from no-login lists: probe each candidate with
+// the gateway probe; the first that answers gets stored in run/pool/freeproxy
+// and activated through the router's freeproxy slot. Each gives a brand-new
+// egress IP. HTTPS CONNECT is end-to-end (certs validated by curl).
+async function freeproxyHunt(config: Config): Promise<{ ok: boolean; ip: string | null }> {
+  const seen = new Set<string>()
+  const candidates: string[] = []
+  for (const [scheme, url] of FREEPROXY_LISTS) {
+    const r = await run(config.curl, ["-sS", "-q", "-m", "20", "--noproxy", "*", url], 25_000)
+    if (!r.ok) continue
+    for (const line of r.output.split(/\r?\n/)) {
+      const m = /^(\d{1,3}(?:\.\d{1,3}){3}:\d{2,5})$/.exec(line.trim())
+      if (!m || seen.has(m[1])) continue
+      seen.add(m[1])
+      candidates.push(`${scheme}://${m[1]}`)
+      if (candidates.length >= FREEPROXY_MAX_CANDIDATES) break
+    }
+    if (candidates.length >= FREEPROXY_MAX_CANDIDATES) break
+  }
+  log(config, `free-proxy hunt: ${candidates.length} candidate(s) from public lists`)
+  for (const cand of candidates) {
+    const verdict = await probeEgress(config, cand, FREEPROXY_PROBE_TIMEOUT_MS)
+    if (verdict !== "works") continue
+    const trace = await proxyTrace(config, cand)
+    if (trace.ip && isBurnt(config, trace.ip)) {
+      log(config, `free-proxy hunt: ${cand} egress ${trace.ip} burnt; skipping`)
+      continue
+    }
+    try {
+      mkdirSync(dirname(config.burntFile), { recursive: true })
+      writeFileSync(`${dirname(config.burntFile)}/freeproxy`, `${cand}\n`, "utf8")
+    } catch {
+      continue
+    }
+    if (!(await activateSlot(config, "freeproxy"))) continue
+    if (trace.ip) noteWorking(config)
+    log(config, `free-proxy hunt: ${cand} works (egress ${trace.ip ?? "?"})`)
+    return { ok: true, ip: trace.ip }
+  }
+  log(config, "free-proxy hunt: no clean proxy found")
+  return { ok: false, ip: null }
 }
 
 async function rotate(config: Config): Promise<RotationResult> {
@@ -368,7 +533,7 @@ async function rotate(config: Config): Promise<RotationResult> {
         config,
         `next new address in ~${Math.max(1, Math.ceil(pace / 60))} min (spreading use of the shared addresses)`,
       )
-      return { ok: false, changed: false, previousIp, ip: lastIp }
+      break // fall through to the Tor / free-proxy hunts below
     }
     log(config, `free limit: switching tunnel pool exit (${attempt}/${config.maxRotations})`)
     // recycleCmd switches to the next warm exit, or waits for a refill when
@@ -435,6 +600,28 @@ async function rotate(config: Config): Promise<RotationResult> {
     }
     await delay(SETTLE_MS)
     return { ok: true, changed, previousIp, ip: trace.ip }
+  }
+  // WARP pool spent: hunt fresh Tor circuits, then free public proxies.
+  // Both are tested with the gateway probe before anything resumes.
+  const tor = await torHunt(config)
+  if (tor.ok) {
+    await delay(SETTLE_MS)
+    return {
+      ok: true,
+      changed: Boolean(tor.ip) && (!origCanon || canon(tor.ip) !== origCanon),
+      previousIp,
+      ip: tor.ip,
+    }
+  }
+  const fp = await freeproxyHunt(config)
+  if (fp.ok) {
+    await delay(SETTLE_MS)
+    return {
+      ok: true,
+      changed: Boolean(fp.ip) && (!origCanon || canon(fp.ip) !== origCanon),
+      previousIp,
+      ip: fp.ip,
+    }
   }
   return { ok: false, changed: false, previousIp, ip: lastIp }
 }

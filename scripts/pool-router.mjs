@@ -17,6 +17,7 @@ for (const item of (args["--slots"] || "w1=8790,w2=8791,w3=8792,tor=19050").spli
   const [name, port] = item.split("=")
   if (name && port) slots.set(name, Number(port))
 }
+const freeproxyFile = args["--freeproxy-file"] || ""
 const [host, port] = listen.split(":")
 const MAX_HEAD = 65536
 const SWITCH_CLOSE_DELAY_MS = 30
@@ -39,7 +40,38 @@ function readActive() {
   }
 }
 
+// Dynamic free-proxy slot: file holds one "host:port" or "http://host:port"
+// line naming a public HTTP proxy (free, no-login lists). HTTPS CONNECT is
+// forwarded end-to-end, so the proxy sees metadata only, never plaintext.
+function readFreeproxy() {
+  if (!freeproxyFile) return null
+  let raw = ""
+  try {
+    raw = fs.readFileSync(freeproxyFile, "utf8").trim()
+  } catch {
+    return null
+  }
+  let scheme = "http"
+  let host = ""
+  let port = ""
+  const withScheme = /^([a-z0-9]+):\/\/\[?([^\s:\]/]+)\]?:(\d+)$/.exec(raw)
+  const bare = withScheme ? null : /^([^\s:]+):(\d+)$/.exec(raw)
+  if (withScheme) {
+    scheme = withScheme[1].toLowerCase()
+    host = withScheme[2]
+    port = withScheme[3]
+  } else if (bare) {
+    host = bare[1]
+    port = bare[2]
+  } else {
+    return null
+  }
+  if (scheme !== "http" || !host || !port) return null
+  return { host, port: Number(port), key: `${host}:${port}` }
+}
+
 let active = ""
+let activeKey = ""
 
 // Every tracked socket pair; destroyed when the active slot changes.
 const conns = new Set()
@@ -71,9 +103,12 @@ function refreshActive(force) {
     clearTimeout(refreshTimer)
     refreshTimer = null
   }
-  if (next === active) return active
+  const fpKey = next === "freeproxy" ? readFreeproxy()?.key || "none" : ""
+  const nextKey = `${next}@${fpKey}`
+  if (nextKey === activeKey) return active
   const prev = active
   active = next
+  activeKey = nextKey
   log(`active slot: ${prev || "(none)"} -> ${active || "(none)"}`)
   // Small delay so the switch is logged before old sockets are cut.
   if (conns.size) {
@@ -134,14 +169,25 @@ const server = net.createServer((client) => {
     const isConnect = method === "CONNECT"
 
     const slot = refreshActive(false)
-    const upstreamPort = slots.get(slot)
+    let upstreamHost = "127.0.0.1"
+    let upstreamPort = slots.get(slot)
+    if (slot === "freeproxy") {
+      const fp = readFreeproxy()
+      if (!fp) {
+        badGateway(client, "no free proxy available\n")
+        cleanup()
+        return
+      }
+      upstreamHost = fp.host
+      upstreamPort = fp.port
+    }
     if (!upstreamPort) {
       badGateway(client, "no tunnel available\n")
       cleanup()
       return
     }
 
-    const upstream = net.connect(upstreamPort, "127.0.0.1")
+    const upstream = net.connect(upstreamPort, upstreamHost)
     pair.upstream = upstream
     upstream.setNoDelay(true)
     let connected = false
@@ -175,10 +221,7 @@ const server = net.createServer((client) => {
 })
 
 // Force half-open sockets to die on switch even if they are mid-tunnel.
-setInterval(() => {
-  const next = readActive()
-  if (next !== active) refreshActive(false)
-}, 250).unref()
+setInterval(() => refreshActive(false), 250).unref()
 
 server.on("error", (err) => {
   log(`router error: ${err.code || err.message}`)
@@ -188,6 +231,7 @@ server.on("error", (err) => {
 
 server.listen(Number(port), host, () => {
   active = readActive()
+  activeKey = `${active}@${active === "freeproxy" ? readFreeproxy()?.key || "none" : ""}`
   log(`router listening on http://${host}:${port} (active: ${active || "none"})`)
 })
 

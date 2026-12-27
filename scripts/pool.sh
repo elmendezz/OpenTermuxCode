@@ -214,7 +214,8 @@ write_torrc() {
   cat > "$ETC/torrc" <<EOF
 SocksPort 0
 HTTPTunnelPort 127.0.0.1:$TOR_HTTP_PORT
-ControlPort 0
+ControlPort 127.0.0.1:19051
+CookieAuthentication 1
 DataDirectory $DEST/var/tor
 Log notice file $LOGS/tor.log
 EOF
@@ -257,7 +258,8 @@ start_router() {
   while port_open "$POOL_PORT" && [ "$i" -lt 10 ]; do sleep 0.3; i=$((i+1)); done
   nohup setsid node "$DEST/scripts/pool-router.mjs" \
     --listen "127.0.0.1:$POOL_PORT" --state "$POOL_DIR/active" \
-    --slots "$slots" --log "$LOGS/router.log" 9>&- 8>&- 7>&- >> "$LOGS/router-err.log" 2>&1 < /dev/null &
+    --slots "$slots" --freeproxy-file "$POOL_DIR/freeproxy" \
+    --log "$LOGS/router.log" 9>&- 8>&- 7>&- >> "$LOGS/router-err.log" 2>&1 < /dev/null &
   printf '%s\n' "$!" > "$POOL_DIR/router.pid"
   i=0
   while [ "$i" -lt 20 ]; do
@@ -609,6 +611,21 @@ cmd_stop() {
   return 0
 }
 
+cmd_activate() { # plugin hunts: switch active slot without a pool next cycle
+  local slot="${1:-}"
+  case "$slot" in
+    w1|w2|w3|tor)
+      port_open "$(slot_port "$slot")" || { plog "activate $slot: port closed"; echo "[err] $slot not listening" >&2; return 1; }
+      set_state "$slot" free ;;
+    freeproxy)
+      [ -s "$POOL_DIR/freeproxy" ] || { plog "activate freeproxy: no proxy file"; echo "[err] no free proxy configured" >&2; return 1; } ;;
+    *) echo "[err] unknown slot ${slot:-}" >&2; return 1 ;;
+  esac
+  set_active "$slot"
+  plog "activate: $slot"
+  echo "[ok] active: $slot"
+}
+
 cmd_status() {
   local cur s st ip pid alive
   cur="$(get_active)"
@@ -640,8 +657,9 @@ case "${1:-}" in
   start) cmd_start ;;
   stop) cmd_stop ;;
   status) cmd_status ;;
+  activate) cmd_activate "${2:-}" ;;
   next) cmd_next ;;
   tick) cmd_tick ;;
   refill-one) cmd_refill_one "${2:-}" ;;
-  *) echo "usage: pool.sh start|stop|status|next|tick|refill-one <slot>" >&2; exit 2 ;;
+  *) echo "usage: pool.sh start|stop|status|activate <slot>|next|tick|refill-one <slot>" >&2; exit 2 ;;
 esac
