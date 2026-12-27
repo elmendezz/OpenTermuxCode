@@ -156,6 +156,20 @@ else
   fail "apt repair wiring"
 fi
 
+# 8c) usque registration passes the CA bundle (Go on Android ignores Termux's store)
+mkdir -p "$TMP/fakebin"
+cat > "$TMP/fakebin/usque" <<'EOF'
+#!/usr/bin/env bash
+printf 'cert=%s\n' "${SSL_CERT_FILE:-}" > "$FAKE_OUT"
+EOF
+chmod +x "$TMP/fakebin/usque"
+printf 'dummy\n' > "$TMP/dummy-ca"
+got_reg="$(env -i HOME="$TMP/home" PATH="$TMP/fakebin:/usr/bin:/bin" FAKE_OUT="$TMP/usque.out" http_proxy=http://bad \
+  bash -c '. "$1/scripts/platform.sh"; OUC_USE_PROOT=0; OUC_CA="$2"; ouc_register_usque "$3" "$4"; echo rc=$?' \
+  _ "$ROOT" "$TMP/dummy-ca" "$TMP/fakebin/usque" "$TMP/conf/usque.json" 2>&1)"
+assert_eq "$(printf '%s\n' "$got_reg" | tail -n1)" "rc=0" "usque register runs with proxy unset"
+assert_eq "$(cat "$TMP/usque.out" 2>/dev/null)" "cert=$TMP/dummy-ca" "usque register passes SSL_CERT_FILE"
+
 # 8b) otc_termux_pkgs repairs a broken apt state and retries
 FAKEBIN="$TMP/fakebin"
 mkdir -p "$FAKEBIN"

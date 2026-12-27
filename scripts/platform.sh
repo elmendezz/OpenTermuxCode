@@ -246,15 +246,17 @@ ouc_backend_http() { [ "$OUC_WARP_BACKEND" = minimal ]; }
 # ouc_register_usque BIN CONF
 # Registers a free WARP device. Must run without the lane proxy env.
 ouc_register_usque() {
-  local bin="$1" conf="$2" dest wrap=()
+  local bin="$1" conf="$2" dest wrap=() envs=()
   dest="$(dirname "$(dirname "$conf")")"
   if [ "$OUC_USE_PROOT" = 1 ]; then
     wrap=(proot -b "$dest/etc/resolv.conf:/etc/resolv.conf" -b "$dest/etc/hosts:/etc/hosts")
   fi
-  env -u http_proxy -u https_proxy -u all_proxy \
+  envs=(env -u http_proxy -u https_proxy -u all_proxy \
       -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY \
-      -u no_proxy -u NO_PROXY \
-    "${wrap[@]}" "$bin" -c "$conf" register --accept-tos >/dev/null 2>&1
+      -u no_proxy -u NO_PROXY)
+  # Go on Android ignores Termux's CA bundle unless SSL_CERT_FILE is set.
+  [ -n "${OUC_CA:-}" ] && [ -s "$OUC_CA" ] && envs+=("SSL_CERT_FILE=$OUC_CA")
+  "${envs[@]}" "${wrap[@]}" "$bin" -c "$conf" register --accept-tos >/dev/null 2>&1
 }
 
 # ouc_backend_healthy PROXY -> 0 if the tunnel carries real WARP traffic.
