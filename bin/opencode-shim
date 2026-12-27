@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# OpenTermuxCode shim — opencode launcher behind the WARP lane.
+# The real binary lives at $PREFIX/bin/opencode (or ~/.opencode/bin/opencode).
+DEST="${OUC_WARP_DEST:-$HOME/.local/share/opentermuxcode}"
+if [ $# -eq 0 ] && [ -t 0 ] && [ -t 1 ] && [ "${OC_MENU_SKIP:-0}" != 1 ] && [ "${OTC_MENU_SKIP:-0}" != 1 ]; then
+  exec bash "$DEST/scripts/menu.sh"
+fi
+exec bash "$DEST/scripts/lane.sh" "$@"

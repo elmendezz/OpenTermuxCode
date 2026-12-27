@@ -1,0 +1,141 @@
+#!/usr/bin/env bash
+# Smoke tests for OpenTermuxCode (run with bash from the repo root).
+set -u
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+FAIL=0
+pass() { printf 'ok   %s\n' "$*"; }
+fail() { printf 'FAIL %s\n' "$*"; FAIL=$((FAIL + 1)); }
+assert_eq() { if [ "$1" = "$2" ]; then pass "$3"; else fail "$3 (got '$1', want '$2')"; fi; }
+
+PY="${PYTHON:-python3}"
+command -v "$PY" >/dev/null 2>&1 || PY=python
+
+# 1) syntax check
+for f in "$ROOT"/install.sh "$ROOT"/uninstall.sh "$ROOT"/get.sh "$ROOT"/bin/opencode-shim "$ROOT"/scripts/*.sh; do
+  if bash -n "$f" 2>/dev/null; then pass "bash -n $(basename "$f")"; else fail "bash -n $(basename "$f")"; fi
+done
+
+# 2) i18n key parity + every statically used key exists
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+mkdir -p "$TMP/home" "$TMP/bin"
+HOME="$TMP/home" bash -c '
+  . "$1/scripts/i18n.sh"
+  printf "%s\n" "${!OTC_EN[@]}" | sort > "$2/en.txt"
+  printf "%s\n" "${!OTC_ES[@]}" | sort > "$2/es.txt"
+' _ "$ROOT" "$TMP"
+if diff -u "$TMP/en.txt" "$TMP/es.txt" > "$TMP/i18n.diff"; then
+  pass "i18n key parity"
+else
+  fail "i18n key parity"; cat "$TMP/i18n.diff"
+fi
+used="$(grep -rhoE '\bt [a-z][a-z0-9_]*' "$ROOT/scripts" "$ROOT/install.sh" "$ROOT/uninstall.sh" \
+  | sed 's/^t //' | sort -u)"
+missing=""
+for k in $used; do
+  grep -q "\[$k\]=" "$ROOT/scripts/i18n.sh" || missing="$missing $k"
+done
+if [ -z "$missing" ]; then pass "i18n keys used exist ($(printf '%s\n' $used | wc -l | tr -d ' ') keys)"; else fail "missing i18n keys:$missing"; fi
+
+# 3) no visible credits in UI/READMEs
+if grep -qE 'ItzSagarOp|sagarxmodder|Hope2333|nawa316|Deury08|Diniboy1123|lipey1' \
+   "$ROOT/scripts/i18n.sh" "$ROOT/scripts/menu.sh" "$ROOT/install.sh" "$ROOT/README.md" "$ROOT/README.es.md" 2>/dev/null; then
+  fail "credits should not show in UI/READMEs"
+else
+  pass "no credits in UI/READMEs"
+fi
+
+# 4) boot auto-start wiring
+grep -q 'BOOT_DIR="$HOME/.termux/boot"' "$ROOT/install.sh" && grep -q 'opentermuxcode.sh' "$ROOT/install.sh" && pass "install writes boot script path" || fail "install boot script path"
+grep -q 'Termux:Boot' "$ROOT/install.sh" && pass "install mentions Termux:Boot" || fail "install Termux:Boot guide"
+grep -q 'termux/boot/opentermuxcode.sh' "$ROOT/uninstall.sh" && pass "uninstall removes boot script" || fail "uninstall boot script removal"
+
+# 5) platform matrix
+cat > "$TMP/bin/uname" <<'EOF'
+#!/usr/bin/env bash
+case "${1:-}" in
+  -s) printf '%s\n' "${FAKE_S:-Linux}" ;;
+  -m) printf '%s\n' "${FAKE_M:-x86_64}" ;;
+  *) printf '%s\n' "${FAKE_S:-Linux}" ;;
+esac
+EOF
+cat > "$TMP/bin/dpkg" <<'EOF'
+#!/usr/bin/env bash
+[ "${1:-}" = "--print-architecture" ] && printf '%s\n' "${FAKE_DPKG:-armhf}"
+EOF
+cat > "$TMP/bin/getprop" <<'EOF'
+#!/usr/bin/env bash
+echo ""
+EOF
+chmod +x "$TMP/bin/"*
+
+platform_case() {
+  local label="$1" want="$2"; shift 2
+  local got
+  got="$(env -i HOME="$TMP/home" PATH="$TMP/bin:/usr/bin:/bin" "$@" bash -c '
+    . "$1/scripts/platform.sh"
+    ouc_daemon_argv /tmp/conf 8789
+    printf "%s|%s|%s|%s|%s|%s|%s|%s|%s\n" "$OUC_OS" "$OUC_ARCH" "$OUC_WARP_BACKEND" "$OUC_BIN_NAME" \
+      "$OUC_USE_PROOT" "$(ouc_asset_name).$(ouc_archive_ext)" \
+      "$(ouc_asset_supported && echo yes || echo no)" "$(basename "$(ouc_config_path "$PWD")")" "${OUC_ARGV[*]}"
+  ' _ "$ROOT")"
+  assert_eq "$got" "$want" "platform $label"
+}
+TP="PREFIX=/data/data/com.termux/files/usr"
+platform_case "armv7l termux" \
+  "android|armv7|usque|usque|1|usque_4.2.1_linux_armv7.zip|yes|usque.json|-c /tmp/conf l4-http-proxy -b 127.0.0.1 -p 8789" \
+  FAKE_S=Linux FAKE_M=armv7l "$TP"
+platform_case "armv8l termux" \
+  "android|armv7|usque|usque|1|usque_4.2.1_linux_armv7.zip|yes|usque.json|-c /tmp/conf l4-http-proxy -b 127.0.0.1 -p 8789" \
+  FAKE_S=Linux FAKE_M=armv8l "$TP"
+platform_case "unknown+dpkg armhf termux" \
+  "android|armv7|usque|usque|1|usque_4.2.1_linux_armv7.zip|yes|usque.json|-c /tmp/conf l4-http-proxy -b 127.0.0.1 -p 8789" \
+  FAKE_S=Linux FAKE_M=unknown FAKE_DPKG=armhf "$TP"
+platform_case "aarch64 termux" \
+  "android|arm64|minimal|warp-minimal|1|warp-minimal_v0.4.0_android_arm64.tar.gz|yes|config.json|-config /tmp/conf" \
+  FAKE_S=Linux FAKE_M=aarch64 "$TP"
+platform_case "armv7 termux minimal forced" \
+  "android|armv7|minimal|warp-minimal|1|warp-minimal_v0.4.0_android_armv7.tar.gz|no|config.json|-config /tmp/conf" \
+  FAKE_S=Linux FAKE_M=armv7l "$TP" OUC_WARP_BACKEND=minimal
+platform_case "usque android arm64" \
+  "android|arm64|usque|usque|1|usque_4.2.1_android_arm64.zip|yes|usque.json|-c /tmp/conf l4-http-proxy -b 127.0.0.1 -p 8789" \
+  FAKE_S=Linux FAKE_M=aarch64 "$TP" OUC_WARP_BACKEND=usque
+platform_case "linux aarch64" \
+  "linux|arm64|minimal|warp-minimal|0|warp-minimal_v0.4.0_linux_arm64.tar.gz|yes|config.json|-config /tmp/conf" \
+  FAKE_S=Linux FAKE_M=aarch64
+platform_case "linux x86_64" \
+  "linux|amd64|minimal|warp-minimal|0|warp-minimal_v0.4.0_linux_amd64.tar.gz|yes|config.json|-config /tmp/conf" \
+  FAKE_S=Linux FAKE_M=x86_64
+platform_case "usque linux amd64" \
+  "linux|amd64|usque|usque|0|usque_4.2.1_linux_amd64.zip|yes|usque.json|-c /tmp/conf l4-http-proxy -b 127.0.0.1 -p 8789" \
+  FAKE_S=Linux FAKE_M=x86_64 OUC_WARP_BACKEND=usque
+
+# 6) config-util.py
+CFG="$TMP/cfg/opencode.jsonc"
+mkdir -p "$TMP/cfg"
+cat > "$CFG" <<'EOF'
+{
+  // user comment
+  "theme": "dark",
+  "plugins": [
+    "some-other-plugin",
+  ],
+}
+EOF
+out="$("$PY" "$ROOT/scripts/config-util.py" v2-add "$CFG" "plugin-dir" "http://127.0.0.1:8789" "bash recycle.sh")"
+case "$out" in changed*) pass "config v2-add jsonc" ;; *) fail "config v2-add jsonc ($out)" ;; esac
+out2="$("$PY" "$ROOT/scripts/config-util.py" v2-add "$CFG" "plugin-dir" "http://127.0.0.1:8789" "bash recycle.sh")"
+assert_eq "$out2" "unchanged" "config v2-add idempotent"
+chk="$("$PY" -c 'import json,sys; d=json.load(open(sys.argv[1])); p=[x for x in d["plugins"] if isinstance(x,dict) and x.get("package")=="plugin-dir"][0]; print(p["options"]["proxyUrl"], "|", p["options"]["recycleCmd"], "|", d["theme"])' "$CFG" 2>&1)"
+assert_eq "$chk" "http://127.0.0.1:8789 | bash recycle.sh | dark" "config fields written"
+out3="$("$PY" "$ROOT/scripts/config-util.py" v2-remove "$CFG" "plugin-dir")"
+case "$out3" in changed*) pass "config v2-remove" ;; *) fail "config v2-remove ($out3)" ;; esac
+chk2="$("$PY" -c 'import json,sys; d=json.load(open(sys.argv[1])); print(len(d["plugins"]), d["plugins"][0])' "$CFG" 2>&1)"
+assert_eq "$chk2" "1 some-other-plugin" "config keeps other plugins"
+
+# 7) plugin patched
+grep -q 'recycleCmd' "$ROOT/plugin/opencode-warp-retry/index.ts" && pass "plugin has recycleCmd" || fail "plugin recycleCmd"
+grep -q 'opentermuxcode/logs/retry-plugin.log' "$ROOT/plugin/opencode-warp-retry/index.ts" && pass "plugin log path" || fail "plugin log path"
+
+echo
+if [ "$FAIL" -eq 0 ]; then echo "ALL PASS"; else echo "$FAIL FAILED"; exit 1; fi
