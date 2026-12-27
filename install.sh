@@ -84,16 +84,22 @@ echo "== $(t step1) =="
 t plat_info "$OUC_OS" "$OUC_ARCH" "$OUC_WARP_BACKEND" "$DEST"
 if [ "$OUC_OS" = android ] && command -v pkg >/dev/null 2>&1; then
   PKGS="ca-certificates curl unzip proot python3 procps"
-  if [ "$OUC_ARCH" = armv7 ]; then PKGS="$PKGS ripgrep nodejs"; fi
+  if [ "$OUC_ARCH" = armv7 ]; then PKGS="$PKGS ripgrep"; fi
   echo "[..] $(t pkg_install "$PKGS")"
   pkg update -y >/dev/null 2>&1 || true
-  if ! pkg install -y $PKGS >/dev/null 2>&1; then
+  if ! otc_apt_healthy; then
+    echo "[..] $(t pkg_repair)"
+    otc_apt_repair >/dev/null 2>&1 || true
+  fi
+  if ! otc_termux_pkgs $PKGS; then
     echo "[warn] $(t pkg_failed)"
-    pkg install -y $PKGS 2>&1 | tail -n 8 | sed 's/^/       /' || true
   fi
   if [ "$OUC_ARCH" = armv7 ] && ! node --experimental-ffi -e "" >/dev/null 2>&1; then
     echo "[..] $(t oc_node_upgrade)"
-    pkg install -y nodejs 2>&1 | tail -n 8 | sed 's/^/       /' || true
+    if ! otc_termux_pkgs nodejs; then
+      echo "[..] $(t pkg_node_replace)"
+      otc_termux_pkgs nodejs nodejs-lts- || true
+    fi
   fi
 fi
 if ! command -v curl >/dev/null 2>&1; then

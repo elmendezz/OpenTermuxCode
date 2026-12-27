@@ -53,7 +53,14 @@ ensure_node_ffi() {
   fi
   echo "[..] $(t oc_node_upgrade)"
   pkg update -y >/dev/null 2>&1 || true
-  pkg install -y nodejs || pkg install -y nodejs-lts || true
+  if ! otc_apt_healthy; then
+    echo "[..] $(t pkg_repair)"
+    otc_apt_repair >/dev/null 2>&1 || true
+  fi
+  if ! otc_termux_pkgs nodejs; then
+    echo "[..] $(t pkg_node_replace)"
+    otc_termux_pkgs nodejs nodejs-lts- || true
+  fi
 }
 
 finish_verify() {
@@ -131,7 +138,11 @@ install_arm32() {
 
   echo "[..] $(t oc_deps)"
   pkg update -y >/dev/null 2>&1 || true
-  pkg install -y ca-certificates curl ripgrep || true
+  if ! otc_apt_healthy; then
+    echo "[..] $(t pkg_repair)"
+    otc_apt_repair >/dev/null 2>&1 || true
+  fi
+  otc_termux_pkgs ca-certificates curl ripgrep || true
   ensure_node_ffi
 
   api="$(api_release nawa316/opencode-armv7-termux || true)"

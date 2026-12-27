@@ -137,16 +137,73 @@ assert_eq "$chk2" "1 some-other-plugin" "config keeps other plugins"
 grep -q 'recycleCmd' "$ROOT/plugin/opencode-warp-retry/index.ts" && pass "plugin has recycleCmd" || fail "plugin recycleCmd"
 grep -q 'opentermuxcode/logs/retry-plugin.log' "$ROOT/plugin/opencode-warp-retry/index.ts" && pass "plugin log path" || fail "plugin log path"
 
-# 8) armv7 install: refresh pkg lists, ensure Node --experimental-ffi, show dpkg errors
+# 8) armv7 install: refresh pkg lists, repair broken apt, ensure Node FFI, show dpkg errors
 grep -q 'pkg update -y' "$ROOT/install.sh" && pass "install refreshes pkg lists" || fail "install refreshes pkg lists"
 grep -q 'oc_node_upgrade' "$ROOT/install.sh" && pass "install checks Node FFI on armv7" || fail "install checks Node FFI"
 if grep -q 'pkg update -y' "$ROOT/scripts/install-opencode.sh" \
    && grep -q 'ensure_node_ffi' "$ROOT/scripts/install-opencode.sh" \
    && grep -q -- '--experimental-ffi' "$ROOT/scripts/install-opencode.sh" \
+   && grep -q 'otc_apt_repair' "$ROOT/scripts/install-opencode.sh" \
    && grep -q 'if dpkg -i "$deb"; then return 0; fi' "$ROOT/scripts/install-opencode.sh"; then
   pass "arm32 installer upgrades Node and shows dpkg errors"
 else
   fail "arm32 node/dpkg handling"
+fi
+if grep -q 'otc_apt_healthy' "$ROOT/install.sh" && grep -q 'otc_apt_repair' "$ROOT/install.sh" \
+   && grep -q 'nodejs-lts-' "$ROOT/install.sh" && grep -q 'nodejs-lts-' "$ROOT/scripts/install-opencode.sh"; then
+  pass "installer repairs broken apt and replaces nodejs-lts"
+else
+  fail "apt repair wiring"
+fi
+
+# 8b) otc_termux_pkgs repairs a broken apt state and retries
+FAKEBIN="$TMP/fakebin"
+mkdir -p "$FAKEBIN"
+cat > "$FAKEBIN/apt-get" <<'EOF'
+#!/usr/bin/env bash
+printf 'apt-get %s\n' "$*" >> "$FAKE_LOG"
+case "${1:-}" in check) [ -e "$FAKE_STATE" ] && exit 100 || exit 0 ;; esac
+exit 0
+EOF
+cat > "$FAKEBIN/pkg" <<'EOF'
+#!/usr/bin/env bash
+printf 'pkg %s\n' "$*" >> "$FAKE_LOG"
+case "${1:-}" in
+  upgrade) rm -f "$FAKE_STATE" "$FAKE_INSTALL_BROKEN"; exit 0 ;;
+  install)
+    if [ -e "$FAKE_STATE" ] || [ -e "$FAKE_INSTALL_BROKEN" ]; then
+      echo "E: Unmet dependencies." >&2; exit 100
+    fi
+    exit 0 ;;
+esac
+exit 0
+EOF
+cat > "$FAKEBIN/dpkg" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+chmod +x "$FAKEBIN/"*
+# (a) apt check reports broken state: repair first, then install succeeds
+touch "$TMP/broken"
+: > "$TMP/apt.log"
+out="$(env -i HOME="$TMP/home" PATH="$FAKEBIN:/usr/bin:/bin" FAKE_STATE="$TMP/broken" FAKE_LOG="$TMP/apt.log" \
+  bash -c '. "$1/scripts/platform.sh"; otc_termux_pkgs demo-pkg; echo rc=$?' _ "$ROOT" 2>&1)"
+assert_eq "$(printf '%s\n' "$out" | tail -n1)" "rc=0" "termux_pkgs repairs broken apt and succeeds"
+if grep -q 'pkg upgrade' "$TMP/apt.log" && [ "$(grep -c 'pkg install' "$TMP/apt.log")" -ge 1 ]; then
+  pass "termux_pkgs repairs before install"
+else
+  fail "termux_pkgs repair order"
+fi
+# (b) apt check passes but install fails: repair and retry once
+touch "$TMP/install-broken"
+: > "$TMP/apt2.log"
+out2="$(env -i HOME="$TMP/home" PATH="$FAKEBIN:/usr/bin:/bin" FAKE_INSTALL_BROKEN="$TMP/install-broken" FAKE_LOG="$TMP/apt2.log" \
+  bash -c '. "$1/scripts/platform.sh"; otc_termux_pkgs demo-pkg; echo rc=$?' _ "$ROOT" 2>&1)"
+assert_eq "$(printf '%s\n' "$out2" | tail -n1)" "rc=0" "termux_pkgs retries failed install after repair"
+if grep -q 'pkg upgrade' "$TMP/apt2.log" && [ "$(grep -c 'pkg install' "$TMP/apt2.log")" = 2 ]; then
+  pass "termux_pkgs install retry count"
+else
+  fail "termux_pkgs install retry count ($(grep -c 'pkg install' "$TMP/apt2.log"))"
 fi
 
 echo

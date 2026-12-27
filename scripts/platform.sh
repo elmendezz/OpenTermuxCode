@@ -384,3 +384,35 @@ otc_supported_here() {
   case "$OUC_OS" in android|linux|darwin|windows) ;; *) return 1 ;; esac
   ouc_asset_supported
 }
+
+# --- Termux package helpers -------------------------------------------------
+# otc_apt_healthy: 0 when dpkg/apt has no unmet dependencies.
+otc_apt_healthy() { apt-get check >/dev/null 2>&1; }
+
+# otc_apt_repair: refresh lists, finish partial upgrades and fix broken deps.
+# Fixes states like "Conflicts ... is to be installed" on Termux after an
+# install against stale package indexes. Silent; caller prints progress.
+otc_apt_repair() {
+  command -v pkg >/dev/null 2>&1 || return 0
+  pkg update -y >/dev/null 2>&1 || true
+  dpkg --configure -a >/dev/null 2>&1 || true
+  apt-get -y --fix-broken install >/dev/null 2>&1 || true
+  pkg upgrade -y >/dev/null 2>&1 || true
+  dpkg --configure -a >/dev/null 2>&1 || true
+  apt-get -y --fix-broken install >/dev/null 2>&1 || true
+  otc_apt_healthy
+}
+
+# otc_termux_pkgs PKG...: install Termux packages via pkg, repairing broken
+# apt state first and retrying once. Prints the failure tail to stderr.
+otc_termux_pkgs() {
+  [ "$#" -gt 0 ] || return 0
+  command -v pkg >/dev/null 2>&1 || return 1
+  local out
+  otc_apt_healthy || otc_apt_repair >/dev/null 2>&1 || true
+  if out="$(pkg install -y "$@" 2>&1)"; then return 0; fi
+  otc_apt_repair >/dev/null 2>&1 || true
+  if out="$(pkg install -y "$@" 2>&1)"; then return 0; fi
+  printf '%s\n' "$out" | tail -n 8 | sed 's/^/       /' >&2
+  return 1
+}
