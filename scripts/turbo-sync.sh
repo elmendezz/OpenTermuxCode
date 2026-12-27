@@ -59,18 +59,21 @@ canon() { # ip -> IPv4 itself, or IPv6 first 4 hextets + ::/64 (mirror pool.sh)
   esac
 }
 
-fetch() { # method path [json-body] -> body on stdout; CODE = HTTP status (0 = no answer)
-  local method="$1" path="$2" body="${3:-}" out code
+fetch() { # method path bodyfile [json-body] -> body in bodyfile; CODE = HTTP status (0 = no answer)
+  # (body goes to a file because callers run us in the current shell; using
+  #  $(fetch ...) would lose CODE in the subshell)
+  local method="$1" path="$2" bodyfile="$3" body="${4:-}" raw="$3.raw" code
   local args=(-sS -q -m 8 -A "otc-hop/1.0" -X "$method")
   [ -n "$body" ] && args+=(-H "Content-Type: application/json" --data-binary "$body")
-  out="$(curl "${args[@]}" --noproxy '' -x "$POOL_PROXY" -w '\n%{http_code}' "$TURBO_URL$path" 2>/dev/null)" || out=""
-  code="${out##*$'\n'}"
-  if [ -z "$out" ] || [ "${#code}" != 3 ]; then # router unreachable: direct once
-    out="$(curl "${args[@]}" --noproxy '*' -w '\n%{http_code}' "$TURBO_URL$path" 2>/dev/null)" || out=""
-    code="${out##*$'\n'}"
+  curl "${args[@]}" --noproxy '' -x "$POOL_PROXY" -w '\n%{http_code}' "$TURBO_URL$path" > "$raw" 2>/dev/null || true
+  code="$(tail -n 1 "$raw" 2>/dev/null)"
+  if [ "${#code}" != 3 ]; then # router unreachable: direct once
+    curl "${args[@]}" --noproxy '*' -w '\n%{http_code}' "$TURBO_URL$path" > "$raw" 2>/dev/null || true
+    code="$(tail -n 1 "$raw" 2>/dev/null)"
   fi
   case "$code" in [0-9][0-9][0-9]) CODE="$code" ;; *) CODE=0 ;; esac
-  printf '%s' "${out%$'\n'*}"
+  sed '$d' "$raw" > "$bodyfile" 2>/dev/null || : > "$bodyfile"
+  rm -f "$raw"
 }
 
 is_ok() { printf '%s' "$1" | grep -q '"ok"[[:space:]]*:[[:space:]]*true'; }
@@ -167,9 +170,9 @@ cmd_sync() {
   state_set last_ask "$now"
   since="$(state_get next)"; since="${since:-0}"
   [ -s "$TURBO_JSON" ] || since=0
-  body="$(fetch GET "/api/turbo/list?since=$since")"
   tmp="$POOL_DIR/turbo-body.tmp.$$"
-  printf '%s' "$body" > "$tmp"
+  fetch GET "/api/turbo/list?since=$since" "$tmp"
+  body="$(cat "$tmp" 2>/dev/null)"
   if [ "$CODE" = 200 ] && is_ok "$body"; then
     succeeded "$tmp" || failed "sync merge"
   else
@@ -193,9 +196,9 @@ cmd_report() { # mode(w|t) ip — tell openhop.cfd this exit is used up (before 
   expect="$(printf 'openhop-turbo:%s:%s' "$day" "$c" | sha256sum | cut -c1-16)"
   since="$(state_get next)"; since="${since:-0}"
   [ -s "$TURBO_JSON" ] || since=0
-  body="$(fetch POST /api/turbo/hit "{\"mode\":\"$mode\",\"inst\":\"$inst\",\"expect\":\"$expect\",\"at\":$((now * 1000)),\"since\":$since}")"
   tmp="$POOL_DIR/turbo-body.tmp.$$"
-  printf '%s' "$body" > "$tmp"
+  fetch POST /api/turbo/hit "$tmp" "{\"mode\":\"$mode\",\"inst\":\"$inst\",\"expect\":\"$expect\",\"at\":$((now * 1000)),\"since\":$since}"
+  body="$(cat "$tmp" 2>/dev/null)"
   if [ "$CODE" = 200 ] && is_ok "$body"; then
     succeeded "$tmp" >/dev/null 2>&1 || true
     plog "reported $c ($mode)"
