@@ -6,6 +6,13 @@
 // as backup, waiting for a refill if all are spent), waits for a changed
 // egress IP, then asks opencode to retry the request.
 //
+// Burnt-egress memory (openhop-style): quota counts per egress canon
+// (IPv4 itself, IPv6 /64), so a free-limit marks the current canon burnt
+// until the daily reset (~01:05 UTC) in run/pool/burnt (shared with
+// pool.sh); rotations skip burnt canons and retry/auto-continue fire only
+// on a clean (non-burnt, canon-changed) egress. A clean response un-burns
+// the current egress.
+//
 // Two recycle modes:
 //   - recycleCmd: external command (bash -c), used by OpenTermuxCode for both
 //     backends (usque stop+start / warp-minimal POST /recycle) via recycle.sh
@@ -15,7 +22,7 @@
 
 import { Plugin } from "@opencode/plugin"
 import { execFile } from "node:child_process"
-import { appendFileSync, mkdirSync } from "node:fs"
+import { appendFileSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { dirname } from "node:path"
 
@@ -25,6 +32,7 @@ type Options = {
   recyclePath?: string
   curl?: string
   logFile?: string
+  burntFile?: string
   retryDelayMs?: number
   maxRotations?: number
   maxAutoContinues?: number
@@ -52,7 +60,7 @@ type PluginState = {
 const DEFAULT_PROXY_URL = "http://127.0.0.1:8789"
 const DEFAULT_RECYCLE_PATH = "/recycle"
 const DEFAULT_RETRY_DELAY_MS = 1_200
-const DEFAULT_MAX_ROTATIONS = 2
+const DEFAULT_MAX_ROTATIONS = 4
 const DEFAULT_MAX_AUTO_CONTINUES = 5
 const AUTO_CONTINUE_RESET_MS = 10 * 60_000
 const AUTO_CONTINUE_TEXT =
@@ -87,17 +95,22 @@ function envValue(...names: string[]) {
 }
 
 function resolveConfig(options: Options) {
+  const logFile =
+    options.logFile ??
+    envValue("WARP_RETRY_LOG") ??
+    `${homedir()}/.local/share/opentermuxcode/logs/retry-plugin.log`
   return {
     proxyUrl: options.proxyUrl ?? envValue("WARP_RETRY_PROXY") ?? DEFAULT_PROXY_URL,
     recycleCmd: options.recycleCmd ?? envValue("WARP_RETRY_RECYCLE_CMD") ?? null,
     recyclePath: options.recyclePath ?? envValue("WARP_RETRY_RECYCLE_PATH") ?? DEFAULT_RECYCLE_PATH,
     curl: options.curl ?? envValue("WARP_RETRY_CURL") ?? "curl",
-    logFile:
-      options.logFile ??
-      envValue("WARP_RETRY_LOG") ??
-      `${homedir()}/.local/share/opentermuxcode/logs/retry-plugin.log`,
+    logFile,
+    burntFile:
+      options.burntFile ??
+      envValue("WARP_RETRY_BURNT") ??
+      `${dirname(dirname(logFile))}/run/pool/burnt`,
     retryDelayMs: options.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS,
-    maxRotations: Math.min(5, Math.max(1, options.maxRotations ?? DEFAULT_MAX_ROTATIONS)),
+    maxRotations: Math.min(8, Math.max(1, options.maxRotations ?? DEFAULT_MAX_ROTATIONS)),
     maxAutoContinues: Math.min(
       20,
       Math.max(1, options.maxAutoContinues ?? DEFAULT_MAX_AUTO_CONTINUES),
@@ -119,6 +132,77 @@ function log(config: Config, message: string) {
 
 function delay(ms: number) {
   return new Promise<void>((resolve) => setTimeout(resolve, ms))
+}
+
+function canon(ip: string | null | undefined): string | null {
+  if (!ip) return null
+  const s = ip.split("%")[0].trim().toLowerCase()
+  if (!s) return null
+  if (s.includes(".")) return s
+  const parts = s.split("::")[0].split(":").filter(Boolean)
+  while (parts.length < 4) parts.push("0")
+  return `${parts.slice(0, 4).join(":")}::/64`
+}
+
+function nextResetEpochSec(nowSec = Math.floor(Date.now() / 1000)) {
+  const sod = nowSec - (nowSec % 86400)
+  let reset = sod + 3900 // daily free-quota reset ~01:05 UTC
+  if (nowSec >= reset) reset += 86400
+  return reset
+}
+
+function loadBurnt(config: Config): Map<string, number> {
+  const map = new Map<string, number>()
+  try {
+    const now = Math.floor(Date.now() / 1000)
+    for (const line of readFileSync(config.burntFile, "utf8").split(/\r?\n/)) {
+      const m = /^(\S+)\s+(\d+)\s*$/.exec(line.trim())
+      const c = m?.[1]
+      const e = Number(m?.[2])
+      if (c && e > now) map.set(c, e)
+    }
+  } catch {
+    // no burnt file yet
+  }
+  return map
+}
+
+function saveBurnt(config: Config, map: Map<string, number>) {
+  try {
+    mkdirSync(dirname(config.burntFile), { recursive: true })
+    const tmp = `${config.burntFile}.tmp.${process.pid}`
+    const lines = [...map.entries()].slice(-500).map(([c, e]) => `${c} ${e}`)
+    writeFileSync(tmp, lines.length ? `${lines.join("\n")}\n` : "", "utf8")
+    renameSync(tmp, config.burntFile)
+  } catch {
+    // best effort
+  }
+}
+
+function markBurnt(config: Config, ip: string | null | undefined) {
+  const c = canon(ip)
+  if (!c) return
+  const map = loadBurnt(config)
+  if (!map.has(c)) {
+    map.set(c, nextResetEpochSec())
+    saveBurnt(config, map)
+    log(config, `burnt ${c} (from ${ip}) until daily reset`)
+  }
+}
+
+function unburn(config: Config, ip: string | null | undefined) {
+  const c = canon(ip)
+  if (!c) return
+  const map = loadBurnt(config)
+  if (map.delete(c)) {
+    saveBurnt(config, map)
+    log(config, `clean response: unburnt ${c}`)
+  }
+}
+
+function isBurnt(config: Config, ip: string | null | undefined) {
+  const c = canon(ip)
+  return c ? loadBurnt(config).has(c) : false
 }
 
 function run(file: string, args: string[], timeout: number) {
@@ -160,6 +244,8 @@ async function rotate(config: Config): Promise<RotationResult> {
   const before = await proxyTrace(config)
   let previousIp = before.ip
   let lastIp = before.ip
+  const origCanon = canon(before.ip)
+  if (before.ip) markBurnt(config, before.ip)
 
   for (let attempt = 1; attempt <= config.maxRotations; attempt++) {
     log(config, `free limit: switching tunnel pool exit (${attempt}/${config.maxRotations})`)
@@ -195,7 +281,14 @@ async function rotate(config: Config): Promise<RotationResult> {
       continue
     }
 
-    const changed = Boolean(trace.ip) && (!previousIp || trace.ip !== previousIp)
+    const candCanon = canon(trace.ip)
+    if (candCanon && isBurnt(config, trace.ip) && attempt < config.maxRotations) {
+      log(config, `candidate ${trace.ip} (${candCanon}) burnt; rotating again`)
+      previousIp = trace.ip
+      continue
+    }
+
+    const changed = Boolean(trace.ip) && (!origCanon || candCanon !== origCanon)
     if (previousIp && trace.ip === previousIp) {
       log(config, `pool ready but egress did not change (${trace.ip ?? "?"})`)
     } else {
@@ -246,6 +339,11 @@ async function autoContinue(ctx: any, config: Config, sessionID: string) {
   if (!result.changed) {
     state.auto.delete(sessionID)
     log(config, `auto-continue: egress IP did not change (${result.ip ?? "?"}); not continuing`)
+    return
+  }
+  if (isBurnt(config, result.ip)) {
+    state.auto.delete(sessionID)
+    log(config, `auto-continue: egress ${result.ip} still burnt; not continuing until daily reset`)
     return
   }
 
@@ -326,6 +424,12 @@ function handleEvent(ctx: any, config: Config, event: any) {
     case "session.execution.succeeded":
       state.auto.delete(sessionID)
       state.attempts.delete(sessionID)
+      // Clean response: current egress has quota, clear its burnt mark.
+      void proxyTrace(config)
+        .then((t) => {
+          if (t.ip) unburn(config, t.ip)
+        })
+        .catch(() => {})
       break
     case "session.execution.interrupted":
       if (state.auto.delete(sessionID)) log(config, `auto-continue: ${sessionID} interrupted; skipped`)
@@ -364,7 +468,7 @@ export default Plugin.define({
     }
     log(
       config,
-      `plugin loaded; free-limit -> ${config.recycleCmd ? "recycleCmd" : "/recycle"} -> retry + auto-continue enabled (max ${config.maxAutoContinues})`,
+      `plugin loaded; free-limit -> ${config.recycleCmd ? "recycleCmd" : "/recycle"} -> retry + auto-continue on clean egress only (max ${config.maxAutoContinues}; burnt: ${config.burntFile})`,
     )
 
     await ctx.session.hook("retry", async (event: any) => {
@@ -373,6 +477,10 @@ export default Plugin.define({
       const result = await ensureRotation(config)
       if (!result.ok) {
         log(config, "rotation not ready; letting the original error surface")
+        return
+      }
+      if (isBurnt(config, result.ip)) {
+        log(config, "no clean egress (burnt until daily reset); letting the original error surface")
         return
       }
       event.decision = { retry: true, delay: config.retryDelayMs }

@@ -50,6 +50,61 @@ set_active() {
   printf '%s\n' "$1" > "$POOL_DIR/active.tmp.$$" && mv -f "$POOL_DIR/active.tmp.$$" "$POOL_DIR/active"
 }
 
+# Burnt-exit memory: quota counts per egress canon (IPv4 itself, IPv6 /64),
+# so a free-limit marks the current canon burnt until the daily reset
+# (~01:05 UTC) and next/refill skip burnt canons instead of wasting retries.
+# Lines: "<canon> <expiry_epoch>". Shared with the retry plugin.
+BURNT_FILE="$POOL_DIR/burnt"
+BURNT_MAX=500
+
+burnt_canon() { # ip -> IPv4 itself, or IPv6 first 4 hextets + ::/64
+  local ip="${1%%\%*}" head
+  case "$ip" in
+    *.*) printf '%s\n' "$ip" ;;
+    *:*)
+      head="${ip%%::*}"
+      printf '%s\n' "$head" | awk -F: '{
+        n = split($0, a, ":"); s = ""
+        for (i = 1; i <= 4; i++) {
+          v = (i <= n && a[i] != "") ? tolower(a[i]) : "0"
+          s = (s == "") ? v : s ":" v
+        }
+        print s "::/64"
+      }'
+      ;;
+    *) printf '%s\n' "$ip" ;;
+  esac
+}
+
+burnt_reset_epoch() { # next daily reset ~01:05 UTC (3900s into the UTC day)
+  local now sod reset
+  now="$(date -u +%s)"
+  sod=$((now - now % 86400))
+  reset=$((sod + 3900))
+  [ "$now" -ge "$reset" ] && reset=$((reset + 86400))
+  printf '%s\n' "$reset"
+}
+
+burnt_add() { # canon -> record until next reset (best effort, prunes expired)
+  local canon="$1" now tmp
+  [ -n "$canon" ] || return 0
+  mkdir -p "$POOL_DIR" 2>/dev/null || true
+  now="$(date -u +%s)"
+  tmp="$BURNT_FILE.tmp.$$"
+  awk -v now="$now" '$2 + 0 > now { print $1, $2 }' "$BURNT_FILE" 2>/dev/null > "$tmp" || true
+  awk -v c="$canon" '$1 == c { found = 1 } END { exit !found }' "$tmp" \
+    || printf '%s %s\n' "$canon" "$(burnt_reset_epoch)" >> "$tmp"
+  tail -n "$BURNT_MAX" "$tmp" > "$tmp.2" 2>/dev/null && mv -f "$tmp.2" "$BURNT_FILE"
+  rm -f "$tmp"
+}
+
+burnt_contains() { # canon -> 0 if listed and unexpired
+  local canon="$1" now
+  [ -n "$canon" ] && [ -f "$BURNT_FILE" ] || return 1
+  now="$(date -u +%s)"
+  awk -v now="$now" -v c="$canon" '$1 == c && $2 + 0 > now { found = 1 } END { exit !found }' "$BURNT_FILE" 2>/dev/null
+}
+
 port_open() { (exec 3<>"/dev/tcp/127.0.0.1/$1") >/dev/null 2>&1; }
 
 trace_port() { # port timeout -> trace body
@@ -309,9 +364,12 @@ cmd_start() {
   # Pick an active slot.
   cur="$(get_active)"
   if [ -z "$cur" ] || [ "$(get_state "$cur")" != free ] || [ ! -s "$POOL_DIR/ip.$cur" ]; then
-    local pick=""
+    local pick="" sip=""
     for s in $SLOT_ORDER; do
-      if [ "$(get_state "$s")" = free ]; then pick="$s"; break; fi
+      [ "$(get_state "$s")" = free ] || continue
+      sip="$(cat "$POOL_DIR/ip.$s" 2>/dev/null | tr -d '[:space:]')"
+      if [ -n "$sip" ] && burnt_contains "$(burnt_canon "$sip")"; then continue; fi
+      pick="$s"; break
     done
     if [ -n "$pick" ]; then set_active "$pick"; else rm -f "$POOL_DIR/active"; fi
   fi
@@ -345,13 +403,20 @@ cmd_next() {
       flock -w 235 8 || { plog "next: lock timeout"; return 1; }
     fi
   fi
-  local prev prev_ip s ip deadline cand=""
+  local prev prev_ip prev_canon="" s ip deadline cand=""
   prev="$(get_active)"
   prev_ip=""
   if [ -n "$prev" ]; then prev_ip="$(cat "$POOL_DIR/ip.$prev" 2>/dev/null | tr -d '[:space:]')"; fi
   if [ -n "$prev" ]; then
     set_state "$prev" exhausted
     plog "next: $prev exhausted (ip=${prev_ip:-?})"
+  fi
+  if [ -n "$prev_ip" ]; then
+    prev_canon="$(burnt_canon "$prev_ip")"
+    if [ "${OUC_POOL_NO_BURN:-0}" != 1 ]; then
+      burnt_add "$prev_canon"
+      plog "next: burnt $prev_canon (from $prev $prev_ip)"
+    fi
   fi
   deadline=$(( $(date +%s) + ${OUC_POOL_WAIT:-200} ))
   while :; do
@@ -364,9 +429,15 @@ cmd_next() {
         kick_refill "$s"
         continue
       fi
-      if [ -n "$prev_ip" ] && [ "$ip" = "$prev_ip" ]; then
+      if [ -n "$prev_canon" ] && [ "$(burnt_canon "$ip")" = "$prev_canon" ]; then
         set_state "$s" exhausted
-        plog "next: $s has same egress $ip; refilling"
+        plog "next: $s has same /64 as prev ($ip); refilling"
+        kick_refill "$s"
+        continue
+      fi
+      if burnt_contains "$(burnt_canon "$ip")"; then
+        set_state "$s" exhausted
+        plog "next: $s ip $ip is burnt; refilling"
         kick_refill "$s"
         continue
       fi
@@ -429,8 +500,12 @@ cmd_refill_one() {
       stop_slot "$slot"
       continue
     fi
-    if [ -n "$old" ] && [ "$ip" = "$old" ]; then
-      plog "refill $slot: same egress $ip on attempt $a/$attempts; retrying"
+    if [ -n "$old" ] && [ "$(burnt_canon "$ip")" = "$(burnt_canon "$old")" ]; then
+      plog "refill $slot: same /64 as before ($ip) on attempt $a/$attempts; retrying"
+      if [ "$a" -lt "$attempts" ]; then stop_slot "$slot"; continue; fi
+    fi
+    if burnt_contains "$(burnt_canon "$ip")"; then
+      plog "refill $slot: ip $ip is burnt; retrying"
       if [ "$a" -lt "$attempts" ]; then stop_slot "$slot"; continue; fi
     fi
     printf '%s\n' "$ip" > "$POOL_DIR/ip.$slot"
@@ -456,7 +531,7 @@ cmd_tick() {
   cur="$(get_active)"
   if [ -z "$rip" ]; then
     plog "tick: router has no egress (active ${cur:-none}); rotating"
-    OUC_POOL_WAIT=0 OUC_POOL_NONBLOCK=1 bash "$SELF" next >> "$POOL_LOG" 2>&1 || true
+    OUC_POOL_WAIT=0 OUC_POOL_NO_BURN=1 OUC_POOL_NONBLOCK=1 bash "$SELF" next >> "$POOL_LOG" 2>&1 || true
     cur="$(get_active)"
   fi
   for s in $ALL_SLOTS; do
