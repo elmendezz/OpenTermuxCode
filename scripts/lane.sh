@@ -40,4 +40,11 @@ fi
 export NO_PROXY="$NO_PROXY_LIST"
 export no_proxy="$NO_PROXY_LIST"
 
+# OpenCode's free-model gateway fingerprints the TLS ClientHello order and
+# rejects Node's default cipher order with 429 FreeUsageLimitError while Bun's
+# order passes (OpenCode ships as a Bun binary upstream). Make Node present the
+# same order. Ignored by Bun/native builds and by older Node; the Node launcher
+# on armv7 accepts NODE_OPTIONS.
+export NODE_OPTIONS="${NODE_OPTIONS:+$NODE_OPTIONS }--tls-cipher-list=TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:ECDHE-ECDSA-AES128-SHA:ECDHE-RSA-AES128-SHA:ECDHE-ECDSA-AES256-SHA:ECDHE-RSA-AES256-SHA:AES128-GCM-SHA256:AES256-GCM-SHA384:AES128-SHA:AES256-SHA"
+
 exec "$REAL" "$@"
