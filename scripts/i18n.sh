@@ -171,6 +171,9 @@ OTC_EN=(
   [gd_hit]='free limit found in log -> rotating WARP exit'
   [gd_fail]='backend recycle failed'
   [gd_cooldown]='cooling down (%ss); skipping'
+  [gd_env_fix]='OpenCode server lacks the tunnel proxy env -> restarting through the shim'
+  [gd_env_ok]='OpenCode server restarted with the tunnel proxy env'
+  [gd_env_fail]='could not restart OpenCode server with the tunnel proxy env; retrying later'
 
   # --- lane.sh -------------------------------------------------------------
   [ln_missing]='Real OpenCode binary not found (shims are ignored).'
@@ -396,6 +399,9 @@ OTC_ES=(
   [gd_hit]='límite gratuito detectado en el log -> rotando salida WARP'
   [gd_fail]='falló el reciclado del backend'
   [gd_cooldown]='en enfriamiento (%ss); omitiendo'
+  [gd_env_fix]='el servidor OpenCode no tiene el proxy del túnel en su entorno -> reiniciando por el shim'
+  [gd_env_ok]='servidor OpenCode reiniciado con el proxy del túnel en su entorno'
+  [gd_env_fail]='no se pudo reiniciar el servidor OpenCode con el proxy del túnel; se reintentará luego'
 
   # --- lane.sh -------------------------------------------------------------
   [ln_missing]='No se encontró el binario real de OpenCode (se ignoran los shims).'

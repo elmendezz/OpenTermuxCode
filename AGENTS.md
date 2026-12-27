@@ -60,10 +60,13 @@ if command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then SUDO=sudo; 
 - `scripts/warp-start.sh`, `warp-stop.sh`, `warp-guard.sh`, `recycle.sh`,
   `warp-hop.sh` — usque pool dispatchers (`recycle.sh` = switch to next warm
   exit, Tor backup, wait/refill if all are spent); `*-legacy.sh` keep the old
-  single-tunnel behavior for other backends.
+  single-tunnel behavior for other backends. `warp-guard.sh` also restarts the
+  OpenCode service through the shim if its process lost the proxy/TLS env.
 - `plugin/opencode-warp-retry/index.ts` — OpenCode v2 retry plugin: on a
   free-limit/429 error runs `recycle.sh` and retries once a new egress IP is
-  visible through `127.0.0.1:8789`.
+  visible through `127.0.0.1:8789`; if the session still fails on the free
+  limit, rotates to a different IP and injects a synthetic auto-continue
+  (bounded, cancelled by user input/interrupt).
 - `tests/smoke.sh` — offline smoke suite; must stay green.
 
 ## Work rules

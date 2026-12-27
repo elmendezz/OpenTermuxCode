@@ -335,5 +335,18 @@ if command -v node >/dev/null 2>&1; then
   node --check "$ROOT/scripts/pool-router.mjs" >/dev/null 2>&1 && pass "node --check pool-router.mjs" || fail "node --check pool-router.mjs"
 fi
 
+# 12) auto-continue after IP change + server proxy-env watchdog
+grep -q 'session.execution.failed' "$ROOT/plugin/opencode-warp-retry/index.ts" \
+  && grep -q 'session.synthetic\|ctx.session.synthetic' "$ROOT/plugin/opencode-warp-retry/index.ts" \
+  && grep -q 'auto-continue' "$ROOT/plugin/opencode-warp-retry/index.ts" \
+  && pass "plugin auto-continues failed sessions after IP rotation" || fail "plugin auto-continue wiring"
+grep -q 'maxAutoContinues' "$ROOT/plugin/opencode-warp-retry/index.ts" \
+  && grep -q 'session.inbox.enqueued' "$ROOT/plugin/opencode-warp-retry/index.ts" \
+  && pass "plugin auto-continue is bounded and cancels on user input" || fail "plugin auto-continue bounds"
+grep -q 'opencode_service_env_ok' "$ROOT/scripts/warp-guard.sh" \
+  && grep -q 'NODE_USE_ENV_PROXY' "$ROOT/scripts/warp-guard.sh" \
+  && grep -q 'service restart' "$ROOT/scripts/warp-guard.sh" \
+  && pass "guard restarts OpenCode server without proxy env" || fail "guard proxy-env watchdog"
+
 echo
 if [ "$FAIL" -eq 0 ]; then echo "ALL PASS"; else echo "$FAIL FAILED"; exit 1; fi

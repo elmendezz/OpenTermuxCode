@@ -27,13 +27,36 @@ type Options = {
   logFile?: string
   retryDelayMs?: number
   maxRotations?: number
+  maxAutoContinues?: number
   requireProxyEnv?: boolean
+}
+
+type RotationResult = {
+  ok: boolean
+  changed: boolean
+  previousIp: string | null
+  ip: string | null
+}
+
+type PendingAutoContinue = {
+  stage: "rotating" | "continuing"
+  attempts: number
+}
+
+type PluginState = {
+  inFlight: Promise<RotationResult> | null
+  auto: Map<string, PendingAutoContinue>
+  attempts: Map<string, { count: number; at: number }>
 }
 
 const DEFAULT_PROXY_URL = "http://127.0.0.1:8789"
 const DEFAULT_RECYCLE_PATH = "/recycle"
 const DEFAULT_RETRY_DELAY_MS = 1_200
 const DEFAULT_MAX_ROTATIONS = 2
+const DEFAULT_MAX_AUTO_CONTINUES = 5
+const AUTO_CONTINUE_RESET_MS = 10 * 60_000
+const AUTO_CONTINUE_TEXT =
+  "The free-model limit was hit, so the exit IP was rotated to a new one. Continue from where you left off without repeating completed work."
 const TRACE_TIMEOUT_MS = 8_000
 const TRACE_POLL_MS = 750
 const TRACE_POLL_ATTEMPTS = 40
@@ -42,8 +65,17 @@ const SETTLE_MS = 800
 const state = (() => {
   const key = Symbol.for("opencode.warp-retry.state")
   const g = globalThis as Record<symbol, unknown>
-  if (!g[key]) g[key] = { inFlight: null as Promise<boolean> | null }
-  return g[key] as { inFlight: Promise<boolean> | null }
+  if (!g[key]) {
+    g[key] = {
+      inFlight: null as Promise<RotationResult> | null,
+      auto: new Map<string, PendingAutoContinue>(),
+      attempts: new Map<string, { count: number; at: number }>(),
+    }
+  }
+  const current = g[key] as PluginState
+  if (!(current.auto instanceof Map)) current.auto = new Map()
+  if (!(current.attempts instanceof Map)) current.attempts = new Map()
+  return current
 })()
 
 function envValue(...names: string[]) {
@@ -66,6 +98,10 @@ function resolveConfig(options: Options) {
       `${homedir()}/.local/share/opentermuxcode/logs/retry-plugin.log`,
     retryDelayMs: options.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS,
     maxRotations: Math.min(5, Math.max(1, options.maxRotations ?? DEFAULT_MAX_ROTATIONS)),
+    maxAutoContinues: Math.min(
+      20,
+      Math.max(1, options.maxAutoContinues ?? DEFAULT_MAX_AUTO_CONTINUES),
+    ),
     requireProxyEnv: options.requireProxyEnv ?? envValue("WARP_RETRY_REQUIRE_PROXY") !== "false",
   }
 }
@@ -120,9 +156,10 @@ async function proxyTrace(config: Config) {
   return { ready: Boolean(ip), ip }
 }
 
-async function rotate(config: Config) {
+async function rotate(config: Config): Promise<RotationResult> {
   const before = await proxyTrace(config)
   let previousIp = before.ip
+  let lastIp = before.ip
 
   for (let attempt = 1; attempt <= config.maxRotations; attempt++) {
     log(config, `free limit: switching tunnel pool exit (${attempt}/${config.maxRotations})`)
@@ -137,7 +174,7 @@ async function rotate(config: Config) {
         )
     if (!recycle.ok) {
       log(config, `recycle failed: ${recycle.output}`)
-      return false
+      return { ok: false, changed: false, previousIp, ip: lastIp }
     }
 
     let trace: { ready: boolean; ip: string | null } = { ready: false, ip: null }
@@ -148,8 +185,9 @@ async function rotate(config: Config) {
     }
     if (!trace.ready) {
       log(config, "proxy did not come back with an egress IP")
-      return false
+      return { ok: false, changed: false, previousIp, ip: null }
     }
+    lastIp = trace.ip
 
     if (previousIp && trace.ip && trace.ip === previousIp && attempt < config.maxRotations) {
       log(config, `same egress ${trace.ip}; rotating again`)
@@ -157,19 +195,24 @@ async function rotate(config: Config) {
       continue
     }
 
-    log(config, `pool ready: ${previousIp ?? "?"} -> ${trace.ip ?? "?"}`)
+    const changed = Boolean(trace.ip) && (!previousIp || trace.ip !== previousIp)
+    if (previousIp && trace.ip === previousIp) {
+      log(config, `pool ready but egress did not change (${trace.ip ?? "?"})`)
+    } else {
+      log(config, `pool ready: ${previousIp ?? "?"} -> ${trace.ip ?? "?"}`)
+    }
     await delay(SETTLE_MS)
-    return true
+    return { ok: true, changed, previousIp, ip: trace.ip }
   }
-  return false
+  return { ok: false, changed: false, previousIp, ip: lastIp }
 }
 
 function ensureRotation(config: Config) {
   if (state.inFlight) return state.inFlight
   const task = rotate(config)
-    .catch((error) => {
+    .catch((error): RotationResult => {
       log(config, `rotation error: ${error instanceof Error ? error.message : String(error)}`)
-      return false
+      return { ok: false, changed: false, previousIp: null, ip: null }
     })
     .finally(() => {
       state.inFlight = null
@@ -186,6 +229,129 @@ function isFreeLimit(error: { type?: string; message?: unknown }) {
   )
 }
 
+async function autoContinue(ctx: any, config: Config, sessionID: string) {
+  const pending = state.auto.get(sessionID)
+  if (!pending || pending.stage !== "rotating") return
+  const result = await ensureRotation(config)
+  // A new execution started or the user replied while we were rotating.
+  if (state.auto.get(sessionID) !== pending) {
+    log(config, `auto-continue: ${sessionID} superseded while rotating; skipped`)
+    return
+  }
+  if (!result.ok) {
+    state.auto.delete(sessionID)
+    log(config, `auto-continue: rotation failed for ${sessionID}; not continuing`)
+    return
+  }
+  if (!result.changed) {
+    state.auto.delete(sessionID)
+    log(config, `auto-continue: egress IP did not change (${result.ip ?? "?"}); not continuing`)
+    return
+  }
+
+  pending.stage = "continuing"
+  try {
+    await ctx.session.synthetic({
+      sessionID,
+      text: AUTO_CONTINUE_TEXT,
+      description: "Continue after IP rotation",
+      metadata: {
+        source: "otc-auto-continue",
+        previousIp: result.previousIp,
+        ip: result.ip,
+      },
+    })
+    if (state.auto.get(sessionID) === pending) state.auto.delete(sessionID)
+    log(
+      config,
+      `auto-continue: ${sessionID} resumed on new egress ${result.previousIp ?? "?"} -> ${result.ip ?? "?"} (${pending.attempts}/${config.maxAutoContinues})`,
+    )
+  } catch (error) {
+    state.auto.delete(sessionID)
+    log(
+      config,
+      `auto-continue: synthetic failed for ${sessionID}: ${error instanceof Error ? error.message : String(error)}`,
+    )
+  }
+}
+
+function scheduleAutoContinue(ctx: any, config: Config, sessionID: string) {
+  const existing = state.auto.get(sessionID)
+  if (existing?.stage === "rotating") return
+  state.auto.delete(sessionID)
+  const now = Date.now()
+  let record = state.attempts.get(sessionID)
+  if (!record || now - record.at > AUTO_CONTINUE_RESET_MS) record = { count: 0, at: now }
+  if (record.count >= config.maxAutoContinues) {
+    log(
+      config,
+      `auto-continue: limit reached for ${sessionID} (${record.count}/${config.maxAutoContinues}); waiting for a new prompt`,
+    )
+    return
+  }
+  record.count += 1
+  record.at = now
+  state.attempts.set(sessionID, record)
+  const pending: PendingAutoContinue = { stage: "rotating", attempts: record.count }
+  state.auto.set(sessionID, pending)
+  log(
+    config,
+    `free limit ended session ${sessionID}; auto-continue ${record.count}/${config.maxAutoContinues} after IP change`,
+  )
+  void autoContinue(ctx, config, sessionID).catch((error) => {
+    state.auto.delete(sessionID)
+    log(
+      config,
+      `auto-continue: error for ${sessionID}: ${error instanceof Error ? error.message : String(error)}`,
+    )
+  })
+}
+
+function handleEvent(ctx: any, config: Config, event: any) {
+  const data = event?.data ?? {}
+  const sessionID = typeof data.sessionID === "string" ? data.sessionID : ""
+  if (!sessionID) return
+
+  switch (event?.type) {
+    case "session.execution.failed": {
+      const error = data.error ?? {}
+      if (isFreeLimit(error)) {
+        scheduleAutoContinue(ctx, config, sessionID)
+      } else {
+        state.auto.delete(sessionID)
+        state.attempts.delete(sessionID)
+      }
+      break
+    }
+    case "session.execution.succeeded":
+      state.auto.delete(sessionID)
+      state.attempts.delete(sessionID)
+      break
+    case "session.execution.interrupted":
+      if (state.auto.delete(sessionID)) log(config, `auto-continue: ${sessionID} interrupted; skipped`)
+      state.attempts.delete(sessionID)
+      break
+    case "session.execution.started": {
+      const pending = state.auto.get(sessionID)
+      if (pending?.stage === "rotating") {
+        state.auto.delete(sessionID)
+        log(config, `auto-continue: ${sessionID} started again before IP rotation; skipped`)
+      }
+      break
+    }
+    case "session.inbox.enqueued":
+      if (data.item?.type === "user") {
+        if (state.auto.delete(sessionID)) log(config, `auto-continue: ${sessionID} cancelled by user prompt`)
+        state.attempts.delete(sessionID)
+      }
+      break
+    case "session.deleted":
+      state.auto.delete(sessionID)
+      state.attempts.delete(sessionID)
+      break
+  }
+}
+
 export default Plugin.define({
   id: "opentermuxcode-warp-retry",
   async setup(ctx: any) {
@@ -196,17 +362,43 @@ export default Plugin.define({
       log(config, `no proxy env matches ${config.proxyUrl}; auto-retry disabled`)
       return
     }
-    log(config, `plugin loaded; free-limit -> ${config.recycleCmd ? "recycleCmd" : "/recycle"} -> retry enabled`)
+    log(
+      config,
+      `plugin loaded; free-limit -> ${config.recycleCmd ? "recycleCmd" : "/recycle"} -> retry + auto-continue enabled (max ${config.maxAutoContinues})`,
+    )
 
     await ctx.session.hook("retry", async (event: any) => {
       if (!isFreeLimit(event.error)) return
       log(config, `free limit on attempt ${event.attempt}; rotating`)
-      const ready = await ensureRotation(config)
-      if (!ready) {
+      const result = await ensureRotation(config)
+      if (!result.ok) {
         log(config, "rotation not ready; letting the original error surface")
         return
       }
       event.decision = { retry: true, delay: config.retryDelayMs }
     })
+
+    void (async () => {
+      try {
+        for await (const event of ctx.event.subscribe({
+          types: [
+            "session.execution.started",
+            "session.execution.failed",
+            "session.execution.succeeded",
+            "session.execution.interrupted",
+            "session.inbox.enqueued",
+            "session.deleted",
+          ],
+        })) {
+          try {
+            handleEvent(ctx, config, event)
+          } catch (error) {
+            log(config, `event handler error: ${error instanceof Error ? error.message : String(error)}`)
+          }
+        }
+      } catch (error) {
+        log(config, `event subscription ended: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    })()
   },
 })
