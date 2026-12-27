@@ -11,7 +11,9 @@
 // until the daily reset (~01:05 UTC) in run/pool/burnt (shared with
 // pool.sh); rotations skip burnt canons and retry/auto-continue fire only
 // on a clean (non-burnt, canon-changed) egress. A clean response un-burns
-// the current egress.
+// the current egress. Like OpenHop it never gives up after N tries: it keeps
+// hopping to fresh non-burnt egresses with pacing waits (1m/5m/15m) and
+// continues only when a clean egress answers.
 //
 // Two recycle modes:
 //   - recycleCmd: external command (bash -c), used by OpenTermuxCode for both
@@ -49,6 +51,7 @@ type RotationResult = {
 type PendingAutoContinue = {
   stage: "rotating" | "continuing"
   attempts: number
+  timer?: ReturnType<typeof setTimeout>
 }
 
 type PluginState = {
@@ -60,9 +63,12 @@ type PluginState = {
 const DEFAULT_PROXY_URL = "http://127.0.0.1:8789"
 const DEFAULT_RECYCLE_PATH = "/recycle"
 const DEFAULT_RETRY_DELAY_MS = 1_200
-const DEFAULT_MAX_ROTATIONS = 4
+const DEFAULT_MAX_ROTATIONS = 8
 const DEFAULT_MAX_AUTO_CONTINUES = 5
-const AUTO_CONTINUE_RESET_MS = 10 * 60_000
+// OpenHop-style pacing once the fast tries are spent: keep hopping to fresh
+// non-burnt egresses with growing waits instead of giving up (OpenHop waits
+// 5m/15m/40m again by addresses used per day).
+const PACE_LADDER_MS = [60_000, 300_000, 900_000]
 const AUTO_CONTINUE_TEXT =
   "The free-model limit was hit, so the exit IP was rotated to a new one. Continue from where you left off without repeating completed work."
 const TRACE_TIMEOUT_MS = 8_000
@@ -322,6 +328,45 @@ function isFreeLimit(error: { type?: string; message?: unknown }) {
   )
 }
 
+function paceMs(count: number, config: Config) {
+  if (count <= config.maxAutoContinues) return 5_000
+  return PACE_LADDER_MS[Math.min(count - config.maxAutoContinues - 1, PACE_LADDER_MS.length - 1)]
+}
+
+function clearAuto(sessionID: string, expected?: PendingAutoContinue) {
+  const cur = state.auto.get(sessionID)
+  if (expected && cur !== expected) return
+  if (cur?.timer) clearTimeout(cur.timer)
+  state.auto.delete(sessionID)
+}
+
+// OpenHop-style: a failed hop never ends the episode. Keep the pending
+// continue alive and hop again after a pacing wait, until a clean egress
+// answers or the user cancels (prompt/interrupt/delete clears it).
+function scheduleRetry(
+  ctx: any,
+  config: Config,
+  sessionID: string,
+  pending: PendingAutoContinue,
+  reason: string,
+) {
+  if (state.auto.get(sessionID) !== pending) return
+  pending.stage = "rotating"
+  const count = (state.attempts.get(sessionID)?.count ?? pending.attempts) + 1
+  state.attempts.set(sessionID, { count, at: Date.now() })
+  pending.attempts = count
+  const waitMs = paceMs(count, config)
+  log(
+    config,
+    `auto-continue: ${sessionID} ${reason}; persistent hop retry ${count} in ${Math.max(1, Math.round(waitMs / 1000))}s`,
+  )
+  if (pending.timer) clearTimeout(pending.timer)
+  pending.timer = setTimeout(() => {
+    void autoContinue(ctx, config, sessionID)
+  }, waitMs)
+  ;(pending.timer as { unref?: () => void }).unref?.()
+}
+
 async function autoContinue(ctx: any, config: Config, sessionID: string) {
   const pending = state.auto.get(sessionID)
   if (!pending || pending.stage !== "rotating") return
@@ -332,18 +377,21 @@ async function autoContinue(ctx: any, config: Config, sessionID: string) {
     return
   }
   if (!result.ok) {
-    state.auto.delete(sessionID)
-    log(config, `auto-continue: rotation failed for ${sessionID}; not continuing`)
+    scheduleRetry(ctx, config, sessionID, pending, "rotation failed; not continuing yet")
     return
   }
   if (!result.changed) {
-    state.auto.delete(sessionID)
-    log(config, `auto-continue: egress IP did not change (${result.ip ?? "?"}); not continuing`)
+    scheduleRetry(
+      ctx,
+      config,
+      sessionID,
+      pending,
+      `egress IP did not change (${result.ip ?? "?"})`,
+    )
     return
   }
   if (isBurnt(config, result.ip)) {
-    state.auto.delete(sessionID)
-    log(config, `auto-continue: egress ${result.ip} still burnt; not continuing until daily reset`)
+    scheduleRetry(ctx, config, sessionID, pending, `egress ${result.ip} still burnt`)
     return
   }
 
@@ -359,49 +407,55 @@ async function autoContinue(ctx: any, config: Config, sessionID: string) {
         ip: result.ip,
       },
     })
-    if (state.auto.get(sessionID) === pending) state.auto.delete(sessionID)
+    clearAuto(sessionID, pending)
     log(
       config,
-      `auto-continue: ${sessionID} resumed on new egress ${result.previousIp ?? "?"} -> ${result.ip ?? "?"} (${pending.attempts}/${config.maxAutoContinues})`,
+      `auto-continue: ${sessionID} resumed on new egress ${result.previousIp ?? "?"} -> ${result.ip ?? "?"} (try ${pending.attempts})`,
     )
   } catch (error) {
-    state.auto.delete(sessionID)
     log(
       config,
       `auto-continue: synthetic failed for ${sessionID}: ${error instanceof Error ? error.message : String(error)}`,
     )
+    scheduleRetry(ctx, config, sessionID, pending, "synthetic send failed")
   }
 }
 
 function scheduleAutoContinue(ctx: any, config: Config, sessionID: string) {
   const existing = state.auto.get(sessionID)
   if (existing?.stage === "rotating") return
-  state.auto.delete(sessionID)
-  const now = Date.now()
-  let record = state.attempts.get(sessionID)
-  if (!record || now - record.at > AUTO_CONTINUE_RESET_MS) record = { count: 0, at: now }
-  if (record.count >= config.maxAutoContinues) {
-    log(
-      config,
-      `auto-continue: limit reached for ${sessionID} (${record.count}/${config.maxAutoContinues}); waiting for a new prompt`,
-    )
-    return
-  }
+  clearAuto(sessionID)
+  const record = state.attempts.get(sessionID) ?? { count: 0, at: Date.now() }
   record.count += 1
-  record.at = now
+  record.at = Date.now()
   state.attempts.set(sessionID, record)
   const pending: PendingAutoContinue = { stage: "rotating", attempts: record.count }
   state.auto.set(sessionID, pending)
+  const waitMs = paceMs(record.count, config)
+  if (waitMs > 5_000) {
+    // OpenHop-style: never give up and wait for a new prompt. Pace the next
+    // hop (1m/5m/15m) and keep trying until a clean egress answers.
+    log(
+      config,
+      `free limit ended session ${sessionID}; auto-continue ${record.count} pacing ${Math.round(waitMs / 1000)}s then hop to a clean egress`,
+    )
+    pending.timer = setTimeout(() => {
+      void autoContinue(ctx, config, sessionID)
+    }, waitMs)
+    ;(pending.timer as { unref?: () => void }).unref?.()
+    return
+  }
   log(
     config,
     `free limit ended session ${sessionID}; auto-continue ${record.count}/${config.maxAutoContinues} after IP change`,
   )
   void autoContinue(ctx, config, sessionID).catch((error) => {
-    state.auto.delete(sessionID)
     log(
       config,
       `auto-continue: error for ${sessionID}: ${error instanceof Error ? error.message : String(error)}`,
     )
+    const p = state.auto.get(sessionID)
+    if (p) scheduleRetry(ctx, config, sessionID, p, "unexpected error")
   })
 }
 
@@ -416,13 +470,13 @@ function handleEvent(ctx: any, config: Config, event: any) {
       if (isFreeLimit(error)) {
         scheduleAutoContinue(ctx, config, sessionID)
       } else {
-        state.auto.delete(sessionID)
+        clearAuto(sessionID)
         state.attempts.delete(sessionID)
       }
       break
     }
     case "session.execution.succeeded":
-      state.auto.delete(sessionID)
+      clearAuto(sessionID)
       state.attempts.delete(sessionID)
       // Clean response: current egress has quota, clear its burnt mark.
       void proxyTrace(config)
@@ -431,26 +485,33 @@ function handleEvent(ctx: any, config: Config, event: any) {
         })
         .catch(() => {})
       break
-    case "session.execution.interrupted":
-      if (state.auto.delete(sessionID)) log(config, `auto-continue: ${sessionID} interrupted; skipped`)
+    case "session.execution.interrupted": {
+      const hadAuto = state.auto.has(sessionID)
+      clearAuto(sessionID)
+      if (hadAuto) log(config, `auto-continue: ${sessionID} interrupted; skipped`)
       state.attempts.delete(sessionID)
+      }
       break
     case "session.execution.started": {
       const pending = state.auto.get(sessionID)
       if (pending?.stage === "rotating") {
-        state.auto.delete(sessionID)
+        clearAuto(sessionID)
         log(config, `auto-continue: ${sessionID} started again before IP rotation; skipped`)
       }
       break
     }
     case "session.inbox.enqueued":
       if (data.item?.type === "user") {
-        if (state.auto.delete(sessionID)) log(config, `auto-continue: ${sessionID} cancelled by user prompt`)
+        {
+          const hadAuto = state.auto.has(sessionID)
+          clearAuto(sessionID)
+          if (hadAuto) log(config, `auto-continue: ${sessionID} cancelled by user prompt`)
+        }
         state.attempts.delete(sessionID)
       }
       break
     case "session.deleted":
-      state.auto.delete(sessionID)
+      clearAuto(sessionID)
       state.attempts.delete(sessionID)
       break
   }
@@ -468,7 +529,7 @@ export default Plugin.define({
     }
     log(
       config,
-      `plugin loaded; free-limit -> ${config.recycleCmd ? "recycleCmd" : "/recycle"} -> retry + auto-continue on clean egress only (max ${config.maxAutoContinues}; burnt: ${config.burntFile})`,
+      `plugin loaded; free-limit -> ${config.recycleCmd ? "recycleCmd" : "/recycle"} -> retry + persistent openhop-style hop until clean egress (fast tries ${config.maxAutoContinues}, then pacing; burnt: ${config.burntFile})`,
     )
 
     await ctx.session.hook("retry", async (event: any) => {
