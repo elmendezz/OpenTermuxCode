@@ -271,6 +271,14 @@ ouc_backend_healthy() {
   esac
 }
 
+# ouc_proxy_ready PROXY -> 0 if the proxy carries traffic to an egress IP.
+# Works for WARP (warp=on) and for the Tor fallback (warp=off, still ip=).
+ouc_proxy_ready() {
+  local proxy="${1:-http://127.0.0.1:8789}"
+  curl -sS --noproxy '' -m 10 -x "$proxy" https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null \
+    | grep -q '^ip='
+}
+
 # ouc_backend_alive PROXY -> 0 if something answers on the proxy port.
 ouc_backend_alive() {
   local proxy="${1:-http://127.0.0.1:8789}" port

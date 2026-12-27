@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# OpenTermuxCode: rotate the WARP exit (/64) and report the new egress IP.
+# OpenTermuxCode: rotate the exit and report the new egress IP.
 set -u
 
 DEST="${OUC_WARP_DEST:-$HOME/.local/share/opentermuxcode}"
@@ -19,17 +19,24 @@ BEFORE="$(egress_ip || true)"
 [ -n "$BEFORE" ] && echo "[i] $(t wh_before "$BEFORE")"
 echo "[..] $(t wh_rotating)"
 
-if ! ouc_backend_recycle "$DEST" "$PROXY"; then
-  echo "[err] $(t wh_recycle_fail)"
-  exit 1
+if [ "$OUC_WARP_BACKEND" = usque ]; then
+  if ! bash "$DEST/scripts/recycle.sh"; then
+    echo "[err] $(t wh_recycle_fail)"
+    exit 1
+  fi
+else
+  if ! ouc_backend_recycle "$DEST" "$PROXY"; then
+    echo "[err] $(t wh_recycle_fail)"
+    exit 1
+  fi
 fi
 
-sleep 2
+sleep 1
 i=0
 AFTER=""
 OK=0
 while [ "$i" -lt 70 ]; do
-  if ouc_backend_healthy "$PROXY"; then
+  if ouc_proxy_ready "$PROXY"; then
     AFTER="$(egress_ip || true)"
     if [ -n "$AFTER" ] && [ "$AFTER" != "$BEFORE" ]; then
       OK=1
@@ -44,9 +51,9 @@ if [ "$OK" = 1 ]; then
   echo "[ok] $(t wh_ok "${BEFORE:-?}" "$AFTER")"
   exit 0
 fi
-if ! ouc_backend_healthy "$PROXY"; then
+if ! ouc_proxy_ready "$PROXY"; then
   echo "[err] $(t wh_down)"
-  exit 1
+else
+  echo "[err] $(t wh_nochange "${BEFORE:-?}")"
 fi
-echo "[err] $(t wh_nochange "${AFTER:-${BEFORE:-?}}")"
 exit 1

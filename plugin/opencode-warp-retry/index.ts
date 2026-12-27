@@ -2,8 +2,9 @@
 //
 // Adapted from lipey1/opencode-warp-retry (MIT) via
 // sagarxmodder/opencode-unlimited-termux (MIT). On a free-limit error it
-// recycles the WARP exit, waits for warp=on with a changed egress IP, then
-// asks opencode to retry the request.
+// asks the tunnel pool to switch to the next warm exit (3 WARP tunnels, Tor
+// as backup, waiting for a refill if all are spent), waits for a changed
+// egress IP, then asks opencode to retry the request.
 //
 // Two recycle modes:
 //   - recycleCmd: external command (bash -c), used by OpenTermuxCode for both
@@ -113,9 +114,10 @@ async function proxyTrace(config: Config) {
     TRACE_TIMEOUT_MS,
   )
   if (!result.ok) return { ready: false, ip: null as string | null }
-  const ready = /(^|\r?\n)warp=on(\r?\n|$)/i.test(result.output)
+  // Any egress with an IP counts: WARP reports warp=on, the Tor backup
+  // reports warp=off but still returns an ip= line.
   const ip = /(^|\r?\n)ip=([^\r\n]+)/.exec(result.output)?.[2]?.trim() ?? null
-  return { ready, ip }
+  return { ready: Boolean(ip), ip }
 }
 
 async function rotate(config: Config) {
@@ -123,10 +125,11 @@ async function rotate(config: Config) {
   let previousIp = before.ip
 
   for (let attempt = 1; attempt <= config.maxRotations; attempt++) {
-    log(config, `free limit: recycling WARP pool (${attempt}/${config.maxRotations})`)
-    // recycleCmd handles both backends (usque stop+start can take ~40s).
+    log(config, `free limit: switching tunnel pool exit (${attempt}/${config.maxRotations})`)
+    // recycleCmd switches to the next warm exit, or waits for a refill when
+    // every WARP/Tor exit is spent (can take a few minutes).
     const recycle = config.recycleCmd
-      ? await run("bash", ["-c", config.recycleCmd], 60_000)
+      ? await run("bash", ["-c", config.recycleCmd], 245_000)
       : await run(
           config.curl,
           ["-sS", "-m", "12", "-X", "POST", `${config.proxyUrl}${config.recyclePath}`],
@@ -144,7 +147,7 @@ async function rotate(config: Config) {
       if (trace.ready) break
     }
     if (!trace.ready) {
-      log(config, "proxy did not come back with warp=on")
+      log(config, "proxy did not come back with an egress IP")
       return false
     }
 
@@ -154,7 +157,7 @@ async function rotate(config: Config) {
       continue
     }
 
-    log(config, `WARP ready: ${previousIp ?? "?"} -> ${trace.ip ?? "?"}`)
+    log(config, `pool ready: ${previousIp ?? "?"} -> ${trace.ip ?? "?"}`)
     await delay(SETTLE_MS)
     return true
   }

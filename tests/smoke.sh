@@ -268,5 +268,34 @@ assert_eq "$(printf '%s\n' "$lane_pre" | cut -d'|' -f4)" "--tls-cipher-list=pres
 grep -q 'conf.d/opentermuxcode.fish' "$ROOT/install.sh" && pass "install writes fish conf" || fail "install fish conf"
 grep -q 'conf.d/opentermuxcode.fish' "$ROOT/uninstall.sh" && pass "uninstall removes fish conf" || fail "uninstall fish conf"
 
+# 11) WARP/Tor pool + AGENTS.md
+[ -f "$ROOT/scripts/pool-router.mjs" ] && pass "pool-router.mjs present" || fail "pool-router.mjs missing"
+[ -f "$ROOT/scripts/pool.sh" ] && pass "pool.sh present" || fail "pool.sh missing"
+grep -q 'HTTPTunnelPort' "$ROOT/scripts/pool.sh" && grep -q '19050' "$ROOT/scripts/pool.sh" \
+  && pass "pool has dedicated Tor (HTTPTunnelPort 19050)" || fail "pool lacks dedicated Tor"
+grep -q 'usque-.*json\|slot_conf' "$ROOT/scripts/pool.sh" && pass "pool uses separate usque configs per slot" || fail "pool missing usque slots"
+grep -q '"--state"' "$ROOT/scripts/pool-router.mjs" && grep -q '502' "$ROOT/scripts/pool-router.mjs" \
+  && pass "router is fail-closed (502 without active slot)" || fail "router fail-closed check"
+grep -q 'pool-router.mjs' "$ROOT/install.sh" && pass "install copies pool-router.mjs" || fail "install missing pool-router.mjs"
+grep -q 'PKGS=.*procps tor' "$ROOT/install.sh" && pass "install includes tor package" || fail "install missing tor package"
+grep -q 'ouc_proxy_ready' "$ROOT/scripts/lane.sh" && pass "lane accepts ip= (WARP or Tor)" || fail "lane uses non-pool health check"
+grep -q 'pool.sh' "$ROOT/scripts/warp-start.sh" && grep -q 'pool.sh' "$ROOT/scripts/warp-stop.sh" \
+  && pass "warp-start/stop dispatch to pool on usque" || fail "warp dispatchers"
+grep -q 'pool.sh' "$ROOT/scripts/recycle.sh" && pass "recycle switches pool exits" || fail "recycle dispatcher"
+grep -q 'recycleCmd' "$ROOT/plugin/opencode-warp-retry/index.ts" && grep -q '245_000\|240_000' "$ROOT/plugin/opencode-warp-retry/index.ts" \
+  && pass "plugin recycle timeout covers waiting for a tunnel" || fail "plugin recycle timeout"
+[ -f "$ROOT/AGENTS.md" ] && pass "AGENTS.md present" || fail "AGENTS.md missing"
+grep -q 'TERMUX_VERSION' "$ROOT/AGENTS.md" && grep -q 'com.termux/files/usr' "$ROOT/AGENTS.md" \
+  && pass "AGENTS.md scoped to Termux" || fail "AGENTS.md Termux guard"
+grep -q 'sudo -n true' "$ROOT/AGENTS.md" && pass "AGENTS.md documents optional sudo" || fail "AGENTS.md sudo detection"
+grep -qi 'fail-closed' "$ROOT/AGENTS.md" && grep -q '127.0.0.1:8789' "$ROOT/AGENTS.md" \
+  && pass "AGENTS.md network policy" || fail "AGENTS.md network policy"
+grep -q 'tsMSfPmKilBX7VItAeB03e6QHrpQ28cyrj8w_RFeeTE' "$ROOT/AGENTS.md" && fail "AGENTS.md leaks service password" || pass "AGENTS.md has no service password"
+grep -q 'opentermuxcode -->' "$ROOT/install.sh" && grep -q 'opentermuxcode -->' "$ROOT/uninstall.sh" \
+  && pass "managed AGENTS.md block installed/removed" || fail "managed AGENTS.md block"
+if command -v node >/dev/null 2>&1; then
+  node --check "$ROOT/scripts/pool-router.mjs" >/dev/null 2>&1 && pass "node --check pool-router.mjs" || fail "node --check pool-router.mjs"
+fi
+
 echo
 if [ "$FAIL" -eq 0 ]; then echo "ALL PASS"; else echo "$FAIL FAILED"; exit 1; fi

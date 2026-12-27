@@ -91,13 +91,24 @@ Log de arranque: `~/.local/share/opentermuxcode/logs/boot.log`.
 opencode -> HTTPS_PROXY http://127.0.0.1:8789 -> usque / warp-minimal -> Cloudflare WARP
 ```
 
-- El shim siempre apunta OpenCode al proxy WARP local (fail-closed): si el
-  túnel está caído, OpenCode falla y el túnel se auto-repara en segundo plano.
-  Nunca cae a la conexión directa.
-- Al arrancar, el script de Termux:Boot espera la red, levanta el túnel e inicia
+- El shim siempre apunta OpenCode al router proxy local (`127.0.0.1:8789`,
+  fail-closed): si no hay túnel, OpenCode falla y el túnel se auto-repara en
+  segundo plano. Nunca cae a la conexión directa.
+- En ARM/Termux (`usque`) el router va delante de un pool: 3 túneles WARP
+  calientes en los puertos internos 8790–8792 más un Tor dedicado de respaldo
+  en 19050 (tu Tor propio del 9050 no se toca). Ante un error de límite
+  gratuito, la salida activa se marca agotada y entra la siguiente caliente
+  (~1 s); la agotada se reinicia y se recarga en segundo plano con una IP
+  nueva, sin fin. Tor se usa solo cuando todos los WARP están agotados, y si
+  nada sirve el reintento espera hasta que algún túnel tenga IP válida.
+- Al arrancar, el script de Termux:Boot espera la red, levanta el pool e inicia
   el servidor en segundo plano de OpenCode (`opencode service start`, puerto
   4096). Conéctate desde la app con `opencode pair` (enlace de un solo uso, 5
   min) o con la URL + contraseña en `~/.config/opencode/service.json`.
+- `AGENTS.md` documenta reglas solo-Termux para agentes (sudo opcional,
+  política de red fail-closed, lista de lo que no tocar). En Termux el
+  instalador mantiene además una copia gestionada en
+  `~/.config/opencode/AGENTS.md`.
 - El plugin de reintento llama a `scripts/recycle.sh` ante errores de límite
   gratuito, espera `warp=on` con una IP nueva y le pide a OpenCode reintentar.
 - Un guard en segundo plano vigila el log de OpenCode por errores de límite y

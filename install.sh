@@ -83,7 +83,7 @@ echo
 echo "== $(t step1) =="
 t plat_info "$OUC_OS" "$OUC_ARCH" "$OUC_WARP_BACKEND" "$DEST"
 if [ "$OUC_OS" = android ] && command -v pkg >/dev/null 2>&1; then
-  PKGS="ca-certificates curl unzip proot python3 procps"
+  PKGS="ca-certificates curl unzip proot python3 procps tor"
   if [ "$OUC_ARCH" = armv7 ]; then PKGS="$PKGS ripgrep"; fi
   echo "[..] $(t pkg_install "$PKGS")"
   pkg update -y >/dev/null 2>&1 || true
@@ -114,11 +114,14 @@ mkdir -p "$DEST/bin" "$DEST/scripts" "$DEST/etc" "$DEST/logs" "$DEST/run" "$DEST
 t copy_files "$DEST"
 cp "$SRC"/scripts/*.sh "$DEST/scripts/"
 cp "$SRC/scripts/config-util.py" "$DEST/scripts/config-util.py"
+cp "$SRC/scripts/pool-router.mjs" "$DEST/scripts/pool-router.mjs"
+[ -f "$SRC/AGENTS.md" ] && cp "$SRC/AGENTS.md" "$DEST/AGENTS.md"
 cp "$SRC/uninstall.sh" "$DEST/uninstall.sh"
 cp "$SRC/bin/opencode-shim" "$DEST/bin/opencode-shim"
 rm -rf "$DEST/plugin/opencode-warp-retry"
 cp -R "$SRC/plugin/opencode-warp-retry" "$DEST/plugin/opencode-warp-retry"
 chmod 700 "$DEST/scripts"/*.sh "$DEST/bin/opencode-shim" "$DEST/uninstall.sh" 2>/dev/null || true
+chmod 755 "$DEST/scripts/pool-router.mjs" 2>/dev/null || true
 printf '%s\n' "$OUC_WARP_BACKEND" > "$DEST/backend"
 otc_save_lang "$OTC_LANG"
 
@@ -306,6 +309,30 @@ if command -v python3 >/dev/null 2>&1; then
   esac
 else
   echo "[warn] $(t plugin_config_missing "$CFG")"
+fi
+
+# --- Managed AGENTS.md block (Termux-only agent rules) -------------------------
+if [ "$OUC_OS" = android ] && [ -s "$DEST/AGENTS.md" ]; then
+  AG="$HOME/.config/opencode/AGENTS.md"
+  mkdir -p "$HOME/.config/opencode" 2>/dev/null || true
+  TMPA="$AG.otc.$$"
+  if [ -f "$AG" ]; then
+    awk '
+      /^<!-- opentermuxcode -->$/ { skip = 1; next }
+      /^<!-- \/opentermuxcode -->$/ { skip = 0; next }
+      skip == 0 { print }
+    ' "$AG" > "$TMPA" 2>/dev/null || : > "$TMPA"
+  else
+    : > "$TMPA"
+  fi
+  {
+    [ -s "$TMPA" ] && printf '\n'
+    printf '<!-- opentermuxcode -->\n'
+    cat "$DEST/AGENTS.md"
+    printf '\n<!-- /opentermuxcode -->\n'
+  } >> "$TMPA"
+  mv "$TMPA" "$AG"
+  echo "[ok] AGENTS.md rules: $AG"
 fi
 
 echo

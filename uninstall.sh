@@ -73,6 +73,15 @@ for prof in "$HOME/.bashrc" "$HOME/.profile"; do
 done
 rm -f "$HOME/.config/fish/conf.d/opentermuxcode.fish"
 
+AG="$HOME/.config/opencode/AGENTS.md"
+if [ -f "$AG" ] && grep -qs '<!-- opentermuxcode -->' "$AG"; then
+  awk '
+    /^<!-- opentermuxcode -->$/ { skip = 1; next }
+    /^<!-- \/opentermuxcode -->$/ { skip = 0; next }
+    skip == 0 { print }
+  ' "$AG" > "$AG.otc.$$" 2>/dev/null && mv "$AG.otc.$$" "$AG"
+fi
+
 BOOT_SH="$HOME/.termux/boot/opentermuxcode.sh"
 if [ -f "$BOOT_SH" ]; then
   rm -f "$BOOT_SH"

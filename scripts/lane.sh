@@ -27,7 +27,7 @@ export HTTPS_PROXY="$PROXY" HTTP_PROXY="$PROXY" ALL_PROXY="$PROXY"
 export https_proxy="$PROXY" http_proxy="$PROXY" all_proxy="$PROXY"
 # Node's fetch/http ignore *_PROXY unless this is set (OpenCode is a Node app).
 export NODE_USE_ENV_PROXY=1
-if ! ouc_backend_healthy "$PROXY"; then
+if ! ouc_proxy_ready "$PROXY"; then
   [ -t 2 ] && echo "[warn] $(t ln_down)" >&2
   # Tunnel down: stay on the dead proxy (fail-closed, no direct fallback) and
   # heal once in the background; the lock dir prevents request storms.

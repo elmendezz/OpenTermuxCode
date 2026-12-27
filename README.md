@@ -88,13 +88,24 @@ Boot log: `~/.local/share/opentermuxcode/logs/boot.log`.
 opencode -> HTTPS_PROXY http://127.0.0.1:8789 -> usque / warp-minimal -> Cloudflare WARP
 ```
 
-- The launcher shim always points OpenCode at the local WARP proxy
-  (fail-closed): if the tunnel is down, OpenCode fails and the tunnel
-  self-heals in the background. It never falls back to the direct connection.
-- On boot, the Termux:Boot script waits for the network, brings the tunnel up
-  and starts the OpenCode background server (`opencode service start`, port
-  4096). Connect from the app with `opencode pair` (one-time link, 5 min) or
-  the server URL + password in `~/.config/opencode/service.json`.
+- The launcher shim always points OpenCode at the local proxy router
+  (`127.0.0.1:8789`, fail-closed): if no tunnel is available, OpenCode fails
+  and the tunnel self-heals in the background. It never falls back to the
+  direct connection.
+- On ARM/Termux (`usque`) the router sits in front of a pool: 3 warm WARP
+  tunnels on internal ports 8790–8792 plus a dedicated Tor backup on 19050
+  (your own Tor on 9050 is never touched). On a free-limit error the active
+  exit is marked spent and the next warm one takes over (~1 s); the spent
+  slot is restarted and refilled in the background with a fresh IP, forever.
+  Tor is used only when every WARP exit is spent, and if nothing is usable the
+  retry waits until some tunnel gets a working IP.
+- On boot, the Termux:Boot script waits for the network, starts the pool and
+  the OpenCode background server (`opencode service start`, port 4096).
+  Connect from the app with `opencode pair` (one-time link, 5 min) or the
+  server URL + password in `~/.config/opencode/service.json`.
+- `AGENTS.md` documents Termux-only rules for coding agents (optional `sudo`
+  handling, fail-closed network policy, do-not-touch list). On Termux the
+  installer also keeps a managed copy inside `~/.config/opencode/AGENTS.md`.
 - The retry plugin calls `scripts/recycle.sh` on free-limit errors, waits for
   `warp=on` with a new egress IP, and asks OpenCode to retry.
 - A background guard watches OpenCode's log for free-limit errors and rotates
