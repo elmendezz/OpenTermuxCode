@@ -15,6 +15,14 @@
 // hopping to fresh non-burnt egresses with pacing waits (1m/5m/15m) and
 // continues only when a clean egress answers.
 //
+// IP-test-first (OpenHop ip_probe clone): after a hop, one tiny gateway
+// request through the new egress decides before any chat is resumed --
+// answers -> works (resume), free-limit 429 -> spent (burn the canon and
+// hop again, chats untouched), anything else -> unknown (resume anyway,
+// never worse than before). Working addresses are also paced OpenHop-style
+// ((20,5m) (30,15m) (50,40m) since the daily reset) so the shared pool is
+// spread over the day instead of hammered.
+//
 // Two recycle modes:
 //   - recycleCmd: external command (bash -c), used by OpenTermuxCode for both
 //     backends (usque stop+start / warp-minimal POST /recycle) via recycle.sh
@@ -75,6 +83,16 @@ const TRACE_TIMEOUT_MS = 8_000
 const TRACE_POLL_MS = 750
 const TRACE_POLL_ATTEMPTS = 40
 const SETTLE_MS = 800
+const GATEWAY_URL = "https://opencode.ai/inference/openai/v1/chat/completions"
+const PROBE_TIMEOUT_MS = 25_000
+// OpenHop pacing steps: (working addresses since the ~01:05 UTC reset,
+// seconds to leave after the last one). Shared WARP/Tor addresses are one
+// pool for every user; a used-up address only returns at the daily reset.
+const PACE_STEPS: ReadonlyArray<readonly [number, number]> = [
+  [20, 300],
+  [30, 900],
+  [50, 2400],
+]
 
 const state = (() => {
   const key = Symbol.for("opencode.warp-retry.state")
@@ -211,6 +229,93 @@ function isBurnt(config: Config, ip: string | null | undefined) {
   return c ? loadBurnt(config).has(c) : false
 }
 
+// Working-address memory for pacing: one epoch-second per line in
+// run/pool/working (next to burnt), pruned to the last 3 days.
+function workingPath(config: Config) {
+  return `${dirname(config.burntFile)}/working`
+}
+
+function resetStartSec(nowSec = Math.floor(Date.now() / 1000)) {
+  const sod = nowSec - (nowSec % 86400)
+  let start = sod + 3900 // daily reset ~01:05 UTC
+  if (nowSec < start) start -= 86400
+  return start
+}
+
+function loadWorking(config: Config): number[] {
+  const now = Math.floor(Date.now() / 1000)
+  const floor = Math.max(resetStartSec(now), now - 3 * 86400)
+  try {
+    return readFileSync(workingPath(config), "utf8")
+      .split(/\r?\n/)
+      .map((line) => Number(line.trim()))
+      .filter((n) => Number.isFinite(n) && n >= floor)
+      .sort((a, b) => a - b)
+  } catch {
+    return []
+  }
+}
+
+function noteWorking(config: Config) {
+  const now = Math.floor(Date.now() / 1000)
+  const list = loadWorking(config)
+  list.push(now)
+  try {
+    mkdirSync(dirname(config.burntFile), { recursive: true })
+    writeFileSync(workingPath(config), `${list.join("\n")}\n`, "utf8")
+  } catch {
+    // best effort: pacing is politeness, not correctness
+  }
+}
+
+// Seconds until the next new address may be taken, 0 = take it now.
+function paceWaitSec(config: Config): number {
+  const list = loadWorking(config)
+  if (!list.length) return 0
+  let gap = 0
+  for (const [count, secs] of PACE_STEPS) {
+    if (list.length >= count) gap = Math.max(gap, secs)
+  }
+  if (!gap) return 0
+  const until = list[list.length - 1] + gap - Math.floor(Date.now() / 1000)
+  return until > 0 ? until : 0
+}
+
+// OpenHop ip_probe verdict, via the gateway instead of a throwaway chat:
+// one tiny request through the candidate egress. 200 = works, 429 =
+// spent (free limit), anything else = unknown (resume anyway).
+async function probeEgress(config: Config): Promise<"works" | "spent" | "unknown"> {
+  const result = await run(
+    config.curl,
+    [
+      "-sS",
+      "-q",
+      "-m",
+      "20",
+      "--proxy",
+      config.proxyUrl,
+      "-o",
+      "/dev/null",
+      "-w",
+      "%{http_code}",
+      "-X",
+      "POST",
+      GATEWAY_URL,
+      "-H",
+      "Authorization: Bearer public",
+      "-H",
+      "Content-Type: application/json",
+      "-d",
+      '{"model":"big-pickle","messages":[{"role":"user","content":"ok"}],"max_tokens":1}',
+    ],
+    PROBE_TIMEOUT_MS,
+  )
+  const code = /(\d{3})\s*$/.exec(result.output)?.[1]
+  if (code === "200") return "works"
+  if (code === "429") return "spent"
+  return "unknown"
+}
+
 function run(file: string, args: string[], timeout: number) {
   return new Promise<{ ok: boolean; output: string }>((resolve) => {
     execFile(file, args, { timeout }, (error, stdout, stderr) => {
@@ -254,6 +359,17 @@ async function rotate(config: Config): Promise<RotationResult> {
   if (before.ip) markBurnt(config, before.ip)
 
   for (let attempt = 1; attempt <= config.maxRotations; attempt++) {
+    // OpenHop pacing: too many working addresses today -> wait instead of
+    // taking another shared address right away. The caller's persistent
+    // retry schedules the next hop; nothing is resumed onto a spent IP.
+    const pace = paceWaitSec(config)
+    if (pace > 0) {
+      log(
+        config,
+        `next new address in ~${Math.max(1, Math.ceil(pace / 60))} min (spreading use of the shared addresses)`,
+      )
+      return { ok: false, changed: false, previousIp, ip: lastIp }
+    }
     log(config, `free limit: switching tunnel pool exit (${attempt}/${config.maxRotations})`)
     // recycleCmd switches to the next warm exit, or waits for a refill when
     // every WARP/Tor exit is spent (can take a few minutes).
@@ -292,6 +408,23 @@ async function rotate(config: Config): Promise<RotationResult> {
       log(config, `candidate ${trace.ip} (${candCanon}) burnt; rotating again`)
       previousIp = trace.ip
       continue
+    }
+
+    // OpenHop IP-test-first: prove this egress before any chat resumes.
+    // Spent -> burn the canon and hop again (chats untouched); unknown ->
+    // resume as before, so the probe can never do worse.
+    const verdict = await probeEgress(config)
+    if (verdict === "spent") {
+      log(config, `ip test: ${trace.ip} spent; rotating again`)
+      markBurnt(config, trace.ip)
+      previousIp = trace.ip
+      continue
+    }
+    if (verdict === "works") {
+      noteWorking(config)
+      log(config, `ip test: ${trace.ip} works`)
+    } else {
+      log(config, `ip test unknown for ${trace.ip ?? "?"}; resuming anyway`)
     }
 
     const changed = Boolean(trace.ip) && (!origCanon || candCanon !== origCanon)

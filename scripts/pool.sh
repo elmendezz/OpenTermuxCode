@@ -531,13 +531,16 @@ cmd_refill_one() {
       stop_slot "$slot"
       continue
     fi
+    # OpenHop clone: never mark a same-/64 or burnt egress free, not even on
+    # the last attempt -- the slot goes down and the pool pauses instead of
+    # resuming chats onto a spent address.
     if [ -n "$old" ] && [ "$(burnt_canon "$ip")" = "$(burnt_canon "$old")" ]; then
       plog "refill $slot: same /64 as before ($ip) on attempt $a/$attempts; retrying"
-      if [ "$a" -lt "$attempts" ]; then stop_slot "$slot"; continue; fi
+      stop_slot "$slot"; continue
     fi
     if burnt_contains "$(burnt_canon "$ip")"; then
       plog "refill $slot: ip $ip is burnt; retrying"
-      if [ "$a" -lt "$attempts" ]; then stop_slot "$slot"; continue; fi
+      stop_slot "$slot"; continue
     fi
     printf '%s\n' "$ip" > "$POOL_DIR/ip.$slot"
     set_state "$slot" free
