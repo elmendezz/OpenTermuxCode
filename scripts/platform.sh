@@ -414,6 +414,37 @@ otc_supported_here() {
   ouc_asset_supported
 }
 
+# --- OpenCode armv7 web UI assets -------------------------------------------
+# The armv7 OpenCode .deb ships a 0-byte placeholder app-archive.bin, so the
+# web UI answers HTTP 500 (RangeError in decode$f). The Node bundle reads
+# lib/opencode/assets/app-archive.bin; restore a verified archive when empty.
+# No-op for other layouts (no opencode.mjs next to assets/) or valid archives.
+OTC_APP_ARCHIVE_URL="${OTC_APP_ARCHIVE_URL:-https://github.com/elmendezz/OpenTermuxCode/releases/download/app-archive-v2.4.1/app-archive.bin}"
+OTC_APP_ARCHIVE_SHA256="c5bd91e1d4a37cceb70f427fc655dc82a5cfa2ae46c82f916080a379dd533e34"
+
+otc_ensure_app_archive() {
+  local assets file tmp got
+  assets="${OPENCODE_NODE_ASSETS_DIR:-${PREFIX:-/data/data/com.termux/files/usr}/lib/opencode/assets}"
+  assets="${assets%/}"
+  file="$assets/app-archive.bin"
+  [ -f "$assets/../opencode.mjs" ] || return 0
+  [ -s "$file" ] && return 0
+  echo "[..] $(t oc_archive_fix)"
+  tmp="$file.otc-tmp.$$"
+  if ! curl -fsSL --noproxy '*' -m 300 "$OTC_APP_ARCHIVE_URL" -o "$tmp" 2>/dev/null; then
+    rm -f "$tmp"; echo "[warn] $(t oc_archive_fail)"; return 1
+  fi
+  got="$(ouc_sha256 "$tmp" 2>/dev/null || true)"
+  if [ -z "$got" ] || [ "$got" != "$OTC_APP_ARCHIVE_SHA256" ]; then
+    rm -f "$tmp"; echo "[warn] $(t oc_archive_fail)"; return 1
+  fi
+  chmod 644 "$tmp" 2>/dev/null || true
+  if ! mv -f "$tmp" "$file"; then
+    rm -f "$tmp"; echo "[warn] $(t oc_archive_fail)"; return 1
+  fi
+  echo "[ok] $(t oc_archive_ok)"
+}
+
 # --- Termux package helpers -------------------------------------------------
 # otc_apt_healthy: 0 when dpkg/apt has no unmet dependencies.
 otc_apt_healthy() { apt-get check >/dev/null 2>&1; }

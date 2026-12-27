@@ -81,6 +81,7 @@ finish_verify() {
       echo "[warn] $(t oc_node_old)"
     fi
   fi
+  otc_ensure_app_archive || true
 }
 
 fallback_generic() {
@@ -188,6 +189,7 @@ main() {
       case "$(dpkg --print-architecture 2>/dev/null || true)" in
         arm|armhf|armel) ensure_node_ffi ;;
       esac
+      otc_ensure_app_archive || true
       return 0
     fi
   fi

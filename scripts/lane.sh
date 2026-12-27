@@ -23,6 +23,9 @@ if [ -z "$REAL" ]; then
   exit 127
 fi
 
+# Self-heal the armv7 web UI archive if the installed copy is empty.
+otc_ensure_app_archive >&2 || true
+
 export HTTPS_PROXY="$PROXY" HTTP_PROXY="$PROXY" ALL_PROXY="$PROXY"
 export https_proxy="$PROXY" http_proxy="$PROXY" all_proxy="$PROXY"
 # Node's fetch/http ignore *_PROXY unless this is set (OpenCode is a Node app).

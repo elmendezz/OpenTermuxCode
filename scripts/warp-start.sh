@@ -19,4 +19,7 @@ if [ -f "$DEST/.no-warp" ]; then
   exit 0
 fi
 
+# Repair the armv7 web UI archive before the server boots (no-op elsewhere).
+otc_ensure_app_archive || true
+
 exec bash "$DEST/scripts/pool.sh" start

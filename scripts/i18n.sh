@@ -136,6 +136,9 @@ OTC_EN=(
   [oc_fallback_pkg]='Trying: pkg install -y opencode'
   [oc_fallback_npm]='Trying: npm install -g opencode-ai'
   [oc_verify_fail]='Could not verify "opencode --version".'
+  [oc_archive_fix]='Web UI assets missing (empty app-archive.bin); downloading them...'
+  [oc_archive_ok]='OpenCode web UI assets restored.'
+  [oc_archive_fail]='Could not restore app-archive.bin; the web UI may keep returning 500.'
 
   # --- warp-start.sh -------------------------------------------------------
   [ws_disabled]='Tunnel disabled (.no-warp). Re-run the installer or delete %s.'
@@ -358,6 +361,9 @@ OTC_ES=(
   [oc_fallback_pkg]='Intentando: pkg install -y opencode'
   [oc_fallback_npm]='Intentando: npm install -g opencode-ai'
   [oc_verify_fail]='No se pudo verificar "opencode --version".'
+  [oc_archive_fix]='Faltan los recursos web (app-archive.bin vacío); descargándolos...'
+  [oc_archive_ok]='Recursos web de OpenCode restaurados.'
+  [oc_archive_fail]='No se pudo restaurar app-archive.bin; la web podría seguir devolviendo 500.'
 
   # --- warp-start.sh -------------------------------------------------------
   [ws_disabled]='Túnel desactivado (.no-warp). Vuelve a ejecutar el instalador o borra %s.'

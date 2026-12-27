@@ -264,6 +264,44 @@ lane_pre="$(lane_run "$LANE" NODE_OPTIONS="--tls-cipher-list=preset")"
 assert_eq "$(printf '%s\n' "$lane_pre" | cut -d'|' -f4)" "--tls-cipher-list=preset" \
   "lane does not duplicate an existing TLS cipher list"
 
+# 9b) armv7 web UI archive self-heal (empty app-archive.bin -> verified download)
+ARCHBIN="$TMP/archbin"
+mkdir -p "$ARCHBIN"
+cat > "$ARCHBIN/curl" <<'EOF'
+#!/usr/bin/env bash
+out=""
+while [ $# -gt 0 ]; do
+  case "$1" in -o) out="$2"; shift 2 ;; *) shift ;; esac
+done
+[ -n "$out" ] && printf 'fresh-archive' > "$out"
+EOF
+chmod +x "$ARCHBIN/curl"
+AR="$TMP/archive/usr/lib/opencode"
+mkdir -p "$AR/assets"
+: > "$AR/opencode.mjs"
+: > "$AR/assets/app-archive.bin"
+arch_run_ok() {
+  env -i PATH="$ARCHBIN:/usr/bin:/bin" HOME="$TMP/home" OPENCODE_NODE_ASSETS_DIR="$AR/assets" \
+    bash -c '. "$1/scripts/i18n.sh"; . "$1/scripts/platform.sh"; ouc_sha256() { printf "%s\n" "$OTC_APP_ARCHIVE_SHA256"; }; otc_ensure_app_archive; echo rc=$?' _ "$ROOT" 2>&1
+}
+arch_run_bad() {
+  env -i PATH="$ARCHBIN:/usr/bin:/bin" HOME="$TMP/home" OPENCODE_NODE_ASSETS_DIR="$AR/assets" \
+    bash -c '. "$1/scripts/i18n.sh"; . "$1/scripts/platform.sh"; ouc_sha256() { echo deadbeef; }; otc_ensure_app_archive; echo rc=$?' _ "$ROOT" 2>&1
+}
+arch_out="$(arch_run_ok)"
+assert_eq "$(printf '%s\n' "$arch_out" | tail -n1)" "rc=0" "app archive self-heal succeeds"
+assert_eq "$(cat "$AR/assets/app-archive.bin")" "fresh-archive" "app archive self-heal replaces empty file"
+printf 'keep-me' > "$AR/assets/app-archive.bin"
+arch_out="$(arch_run_ok)"
+assert_eq "$(cat "$AR/assets/app-archive.bin")" "keep-me" "app archive self-heal keeps valid file"
+: > "$AR/assets/app-archive.bin"
+arch_out="$(arch_run_bad)"
+assert_eq "$(printf '%s\n' "$arch_out" | tail -n1)" "rc=1" "app archive self-heal rejects bad checksum"
+assert_eq "$(wc -c < "$AR/assets/app-archive.bin" | tr -d ' ')" "0" "app archive self-heal leaves empty file on mismatch"
+grep -q 'otc_ensure_app_archive' "$ROOT/scripts/install-opencode.sh" && grep -q 'otc_ensure_app_archive' "$ROOT/scripts/lane.sh" \
+  && grep -q 'otc_ensure_app_archive' "$ROOT/scripts/warp-start.sh" && pass "app archive self-heal wired into install, lane and boot" \
+  || fail "app archive self-heal wiring"
+
 # 10) fish shell PATH integration
 grep -q 'conf.d/opentermuxcode.fish' "$ROOT/install.sh" && pass "install writes fish conf" || fail "install fish conf"
 grep -q 'conf.d/opentermuxcode.fish' "$ROOT/uninstall.sh" && pass "uninstall removes fish conf" || fail "uninstall fish conf"
