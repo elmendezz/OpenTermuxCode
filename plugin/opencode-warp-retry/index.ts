@@ -77,7 +77,9 @@ const DEFAULT_MAX_AUTO_CONTINUES = 5
 // OpenHop-style pacing once the fast tries are spent: keep hopping to fresh
 // non-burnt egresses with growing waits instead of giving up (OpenHop waits
 // 5m/15m/40m again by addresses used per day).
-const PACE_LADDER_MS = [60_000, 300_000, 900_000]
+// Capped at 300s so a fresh egress after the ~01:05 UTC reset is caught
+// within minutes, never left waiting 15 min.
+const PACE_LADDER_MS = [60_000, 180_000, 300_000]
 const AUTO_CONTINUE_TEXT =
   "The free-model limit was hit, so the exit IP was rotated to a new one. Continue from where you left off without repeating completed work."
 const TRACE_TIMEOUT_MS = 8_000
@@ -391,7 +393,9 @@ async function activateSlot(config: Config, slot: string): Promise<boolean> {
 
 // Ask Tor for a fresh circuit via its control port (cookie auth). Tor asks
 // for at most one NEWNYM per 10s, so callers space the tries out.
-function torNewnym(config: Config): Promise<boolean> {
+// NEWNYM alone often keeps the same exit (Tor reuses circuits), so callers
+// pass spent exits as ExcludeExitNodes — the same trick OpenHop uses.
+function torNewnym(config: Config, excludes: string[] = []): Promise<boolean> {
   const dest = dirname(dirname(dirname(config.burntFile)))
   let cookie = ""
   try {
@@ -416,12 +420,14 @@ function torNewnym(config: Config): Promise<boolean> {
       sock.destroy()
       done(false)
     }, 6_000)
+    const wantOks = excludes.length ? 3 : 2
     sock.on("connect", () => {
-      sock.write(`AUTHENTICATE ${cookie}\r\nSIGNAL NEWNYM\r\nQUIT\r\n`)
+      const setconf = excludes.length ? `SETCONF ExcludeExitNodes=${excludes.join(",")}\r\n` : ""
+      sock.write(`AUTHENTICATE ${cookie}\r\n${setconf}SIGNAL NEWNYM\r\nQUIT\r\n`)
     })
     sock.on("data", (chunk) => {
       buf += chunk.toString()
-      if ((buf.match(/250 OK/g) || []).length >= 2) {
+      if ((buf.match(/250 OK/g) || []).length >= wantOks) {
         sock.end()
         done(true)
       }
@@ -435,18 +441,38 @@ function torNewnym(config: Config): Promise<boolean> {
 // TOR_HUNT_TRIES circuits, proving each with the gateway probe before
 // activating the tor slot.
 async function torHunt(config: Config): Promise<{ ok: boolean; ip: string | null }> {
+  // Seed the exclusion list with every burnt IPv4 exit, then grow it with
+  // each exit this hunt proves spent, so NEWNYM cannot hand back a known
+  // dead exit. Tor exits are IPv4, so only IPv4 canons belong here.
+  const excludes = new Set<string>()
+  for (const c of loadBurnt(config).keys()) {
+    if (c.includes(".")) excludes.add(c)
+  }
+  let prevIp: string | null = null
+  const first = await proxyTrace(config, TOR_PROXY_URL)
+  if (first.ready && first.ip) {
+    prevIp = first.ip
+    excludes.add(first.ip)
+  }
   for (let n = 1; n <= TOR_HUNT_TRIES; n++) {
-    if (!(await torNewnym(config))) {
+    if (!(await torNewnym(config, [...excludes]))) {
       log(config, "tor hunt: NEWNYM failed (control port down?)")
       return { ok: false, ip: null }
     }
-    await delay(12_000)
-    const trace = await proxyTrace(config, TOR_PROXY_URL)
+    // Poll until the exit actually changes (NEWNYM is not instant).
+    let trace: Awaited<ReturnType<typeof proxyTrace>> = { ready: false, ip: null }
+    for (let i = 0; i < 5; i++) {
+      await delay(4_000)
+      trace = await proxyTrace(config, TOR_PROXY_URL)
+      if (trace.ready && trace.ip && trace.ip !== prevIp) break
+    }
     if (!trace.ready || !trace.ip) {
       log(config, `tor hunt: circuit ${n} no egress yet`)
       await delay(6_000)
       continue
     }
+    prevIp = trace.ip
+    excludes.add(trace.ip)
     if (isBurnt(config, trace.ip)) {
       log(config, `tor hunt: circuit ${n} ${trace.ip} burnt; skipping`)
       await delay(6_000)

@@ -216,6 +216,7 @@ SocksPort 0
 HTTPTunnelPort 127.0.0.1:$TOR_HTTP_PORT
 ControlPort 127.0.0.1:19051
 CookieAuthentication 1
+MaxCircuitDirtiness 30
 DataDirectory $DEST/var/tor
 Log notice file $LOGS/tor.log
 EOF
